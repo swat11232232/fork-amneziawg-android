@@ -205,7 +205,7 @@
     <string name="tunnel_error_already_exists">El túnel \"%s\" ja existeix</string>
     <string name="tunnel_error_invalid_name">Nom no vàlid</string>
     <string name="tunnel_name">Nom del túnel</string>
-    <string name="tunnel_on_error">No s\'ha estat capaç d\'activar el túnel (wgTurnOn ha retornat %d)</string>
+    <string name="tunnel_on_error">No s\'ha estat capaç d\'activar el túnel (Rust backend ha retornat %d)</string>
     <string name="tunnel_dns_failure">Impossible resoldre el nom del domini \"%s\"</string>
     <string name="tunnel_rename_error">No s\'ha pogut renombrar el túnel: %s</string>
     <string name="tunnel_rename_success">El nom del túnel s\'ha canviat correctament a \"%s\"</string>

@@ -209,11 +209,11 @@
     <string name="tunnel_error_invalid_name">名称无效</string>
     <string name="tunnel_list_placeholder">点击下方按钮添加隧道</string>
     <string name="tunnel_name">隧道名称</string>
-    <string name="tunnel_on_error">无法开启隧道（wgTurnOn returned %d）</string>
+    <string name="tunnel_on_error">无法开启隧道（Rust backend returned %d）</string>
     <string name="tunnel_dns_failure">无法解析 DNS 主机名：“%s”</string>
     <string name="tunnel_rename_error">无法重命名隧道：%s</string>
     <string name="tunnel_rename_success">隧道已重命名为 “%s”</string>
-    <string name="type_name_go_userspace">Go userspace</string>
+    <string name="type_name_rust_userspace">Rust userspace</string>
     <string name="type_name_kernel_module">Kernel module</string>
     <string name="unknown_error">未知错误</string>
     <string name="version_summary">%1$s backend %2$s</string>

@@ -9,6 +9,7 @@
 .cxx/
 Thumbs.db
 build/
+tunnel/rust/target/
 *.apk
 *.class
 *.dex
