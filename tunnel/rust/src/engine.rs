@@ -1050,7 +1050,7 @@ mod tests {
         let local_private = StaticSecret::random();
         let local_public = PublicKey::from(&local_private);
         let config = Amnezia3Config::default();
-        let tunnel_index = 0x0012_3456;
+        let tunnel_index: u32 = 0x0012_3456;
         let receiver_index = (tunnel_index << 8) | 7;
         let peer_indexes = HashMap::from([(tunnel_index, 9usize)]);
 
@@ -1147,7 +1147,7 @@ mod tests {
             peer_index_by_key,
             peer_index_by_tunnel_index: HashMap::from([(7, 0)]),
             local_private_key: local_private,
-            local_public_key,
+            local_public_key: local_public,
             amnezia: config,
             rate_limiter: client_rate_limiter,
         }));

@@ -9,7 +9,7 @@ use zeroize::Zeroize;
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_generatePrivateKey<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jbyteArray {
     let Ok(mut private_key) = key::generate_private_key() else {
@@ -28,7 +28,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_generatePrivateKey<'local
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_derivePublicKey<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _class: JClass<'local>,
     private_key: JByteArray<'local>,
 ) -> jbyteArray {
@@ -51,7 +51,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_derivePublicKey<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgTurnOn<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _class: JClass<'local>,
     _interface_name: JString<'local>,
     tun_fd: jint,
@@ -117,7 +117,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSocketV6(
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetConfig<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _class: JClass<'local>,
     handle: jint,
 ) -> jstring {
@@ -131,7 +131,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetConfig<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgVersion<'local>(
-    mut env: JNIEnv<'local>,
+    env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
     env.new_string(concat!("awg-rust ", env!("CARGO_PKG_VERSION"), " / awgtun 0.12.0"))
