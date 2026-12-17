@@ -1,5 +1,6 @@
 @file:Suppress("UnstableApiUsage")
 
+import java.io.File
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.logging.TestLogEvent
@@ -61,7 +62,7 @@ tasks.withType<Test>().configureEach {
     val nativeLibraryPath = listOfNotNull(
         file("rust/target/release").absolutePath,
         System.getProperty("java.library.path")
-    ).joinToString(java.io.File.pathSeparator)
+    ).joinToString(File.pathSeparator)
     systemProperty("java.library.path", nativeLibraryPath)
 }
 val cmakeAndroidPackageName: String = providers.environmentVariable("ANDROID_PACKAGE_NAME").getOrElse(pkg)
