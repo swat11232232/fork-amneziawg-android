@@ -69,6 +69,8 @@ jobs:
 
     - name: Test Rust engine
       shell: bash
+      env:
+        CARGO_TERM_COLOR: never
       run: |
         set -euo pipefail
         cargo test --manifest-path tunnel/rust/Cargo.toml --message-format short 2>&1 | tee "$RUNNER_TEMP/rust-test.log"
