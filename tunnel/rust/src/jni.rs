@@ -9,7 +9,7 @@ use zeroize::Zeroize;
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_generatePrivateKey<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jbyteArray {
     let Ok(mut private_key) = key::generate_private_key() else {
@@ -51,7 +51,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_derivePublicKey<'local>(
 
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgTurnOn<'local>(
-    env: JNIEnv<'local>,
+    mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     _interface_name: JString<'local>,
     tun_fd: jint,
