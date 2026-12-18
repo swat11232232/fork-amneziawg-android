@@ -2,6 +2,7 @@ use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
 use crate::congestion::UdpPacer;
 use crate::frame::encode_frame;
 use crate::session::SessionMetadata;
+use crate::udp_gso::{self, MIN_SEGMENT_SIZE};
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
 use awgtun::noise::rate_limiter::RateLimiter;
@@ -19,7 +20,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
-use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
@@ -27,7 +27,7 @@ use tokio::time::{self, MissedTickBehavior};
 use zeroize::Zeroize;
 
 const MAX_PACKET_SIZE: usize = u16::MAX as usize;
-const MAX_UDP_PAYLOAD_SIZE: usize = 65_507;
+const MAX_UDP_PAYLOAD_SIZE: usize = udp_gso::MAX_UDP_PAYLOAD_SIZE;
 // Fixed WireGuard handshake-init/cookie-reply lengths before AWG padding.
 const HANDSHAKE_INIT_SIZE: usize = 148;
 const HANDSHAKE_RESPONSE_SIZE: usize = 92;
@@ -60,6 +60,7 @@ struct EngineState {
 struct NetworkPacket {
     bytes: Bytes,
     endpoint: SocketAddr,
+    gso_eligible: bool,
 }
 
 #[derive(Default)]
@@ -424,20 +425,54 @@ fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
     unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
 }
 
+fn register_udp(socket: StdUdpSocket) -> io::Result<AsyncFd<StdUdpSocket>> {
+    AsyncFd::new(socket)
+}
+
+#[derive(Clone)]
+struct UdpSocketEntry {
+    io: Arc<AsyncFd<StdUdpSocket>>,
+    gso_enabled: Arc<AtomicBool>,
+}
+
+impl UdpSocketEntry {
+    fn new(io: AsyncFd<StdUdpSocket>) -> Self {
+        Self {
+            io: Arc::new(io),
+            gso_enabled: Arc::new(AtomicBool::new(cfg!(any(
+                target_os = "android",
+                target_os = "linux"
+            )))),
+        }
+    }
+
+    fn is_gso_enabled(&self) -> bool {
+        self.gso_enabled.load(Ordering::Acquire)
+    }
+
+    fn disable_gso(&self, error: &io::Error) {
+        if self.gso_enabled.swap(false, Ordering::AcqRel) {
+            eprintln!(
+                "[awg-rust] UDP GSO is unavailable for this socket; using per-datagram sends: {error}"
+            );
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SocketSet {
-    v4: Arc<UdpSocket>,
-    v6: Option<Arc<UdpSocket>>,
+    v4: UdpSocketEntry,
+    v6: Option<UdpSocketEntry>,
     amnezia: Amnezia3Config,
     pacer: Arc<UdpPacer>,
 }
 
 impl SocketSet {
-    fn for_address(&self, address: SocketAddr) -> Option<Arc<UdpSocket>> {
+    fn for_address(&self, address: SocketAddr) -> Option<&UdpSocketEntry> {
         if address.is_ipv4() {
-            Some(Arc::clone(&self.v4))
+            Some(&self.v4)
         } else {
-            self.v6.as_ref().map(Arc::clone)
+            self.v6.as_ref()
         }
     }
 }
@@ -460,8 +495,8 @@ async fn run_engine(
         }
     };
 
-    let udp4 = match UdpSocket::from_std(udp4_std) {
-        Ok(socket) => Arc::new(socket),
+    let udp4 = match register_udp(udp4_std) {
+        Ok(socket) => UdpSocketEntry::new(socket),
         Err(error) => {
             let message = format!("failed to register IPv4 UDP socket: {error}");
             eprintln!("[awg-rust] {message}");
@@ -469,8 +504,8 @@ async fn run_engine(
             return;
         }
     };
-    let udp6 = match udp6_std.map(UdpSocket::from_std).transpose() {
-        Ok(socket) => socket.map(Arc::new),
+    let udp6 = match udp6_std.map(register_udp).transpose() {
+        Ok(socket) => socket.map(UdpSocketEntry::new),
         Err(error) => {
             let message = format!("failed to register IPv6 UDP socket: {error}");
             eprintln!("[awg-rust] {message}");
@@ -501,7 +536,7 @@ async fn run_engine(
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     tasks.spawn(network_to_tun(
-        Arc::clone(&sockets.v4),
+        Arc::clone(&sockets.v4.io),
         sockets.clone(),
         Arc::clone(&tun),
         Arc::clone(&state),
@@ -511,7 +546,7 @@ async fn run_engine(
     ));
     if let Some(udp6) = sockets.v6.as_ref() {
         tasks.spawn(network_to_tun(
-            Arc::clone(udp6),
+            Arc::clone(&udp6.io),
             sockets.clone(),
             Arc::clone(&tun),
             Arc::clone(&state),
@@ -561,18 +596,28 @@ async fn tun_to_network(
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let read = read_tun_packet(&tun, &mut input[..]).await?;
-        if read == 0 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
-        }
+        let mut packets = Vec::new();
+        for packet_index in 0..udp_gso::MAX_SEGMENTS {
+            let read = if packet_index == 0 {
+                read_tun_packet(&tun, &mut input[..]).await?
+            } else {
+                match try_read_tun_packet(&tun, &mut input[..]).await? {
+                    Some(read) => read,
+                    None => break,
+                }
+            };
+            if read == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
+            }
 
-        let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
+            packets.extend(encapsulate_packet(&state, &input[..read], &mut output[..]));
+        }
         send_network_packets(&sockets, packets).await;
     }
 }
 
 async fn network_to_tun(
-    socket: Arc<UdpSocket>,
+    socket: Arc<AsyncFd<StdUdpSocket>>,
     sockets: SocketSet,
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
@@ -584,7 +629,7 @@ async fn network_to_tun(
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let (read, source) = socket.recv_from(&mut input[..]).await?;
+        let (read, source) = recv_udp_from(&socket, &mut input[..]).await?;
         let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
 
         send_network_packets(&sockets, actions.network).await;
@@ -614,6 +659,17 @@ async fn tunnel_timers(
 
 async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<usize> {
     loop {
+        if let Some(read) = try_read_tun_packet(tun, output).await? {
+            return Ok(read);
+        }
+    }
+}
+
+async fn try_read_tun_packet(
+    tun: &AsyncFd<OwnedFd>,
+    output: &mut [u8],
+) -> io::Result<Option<usize>> {
+    loop {
         let mut readiness = tun.readable().await?;
         match readiness.try_io(|inner| {
             let result = unsafe {
@@ -629,7 +685,38 @@ async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Resul
                 Ok(result as usize)
             }
         }) {
-            Ok(Ok(read)) => return Ok(read),
+            Ok(Ok(read)) => return Ok(Some(read)),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
+async fn recv_udp_from(
+    socket: &AsyncFd<StdUdpSocket>,
+    output: &mut [u8],
+) -> io::Result<(usize, SocketAddr)> {
+    loop {
+        let mut readiness = socket.readable().await?;
+        match readiness.try_io(|inner| inner.get_ref().recv_from(output)) {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => continue,
+        }
+    }
+}
+
+async fn send_udp_to(
+    socket: &AsyncFd<StdUdpSocket>,
+    packet: &[u8],
+    endpoint: SocketAddr,
+) -> io::Result<usize> {
+    loop {
+        let mut readiness = socket.writable().await?;
+        match readiness.try_io(|inner| inner.get_ref().send_to(packet, endpoint)) {
+            Ok(Ok(written)) => return Ok(written),
             Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
             Ok(Err(error)) => return Err(error),
             Err(_) => continue,
@@ -687,9 +774,17 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
     match peer.tunnel.encapsulate(packet, output) {
         TunnResult::WriteToNetwork(packet) => {
             let packet = Bytes::copy_from_slice(packet);
-            let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            network_packets(endpoint, queued)
+            let gso_eligible = is_gso_data_packet(&packet, &peer.amnezia);
+            let queued = drain_peer_queue(&mut peer.tunnel);
+            let mut outgoing = network_packets(endpoint, queued);
+            if let Some(endpoint) = endpoint {
+                outgoing.push(NetworkPacket {
+                    bytes: packet,
+                    endpoint,
+                    gso_eligible,
+                });
+            }
+            outgoing
         }
         _ => Vec::new(),
     }
@@ -946,45 +1041,181 @@ fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<Net
     };
     packets
         .into_iter()
-        .map(|bytes| NetworkPacket { bytes, endpoint })
+        .map(|bytes| NetworkPacket {
+            bytes,
+            endpoint,
+            // Queued awgtun datagrams include handshake, junk and decoy
+            // traffic. Only the direct transport result from encapsulate_packet
+            // is explicitly marked eligible for UDP GSO.
+            gso_eligible: false,
+        })
         .collect()
 }
 
 async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    for packet in packets {
+    let mut packet_index = 0;
+    while packet_index < packets.len() {
+        let packet = &packets[packet_index];
         let Some(socket) = sockets.for_address(packet.endpoint) else {
+            packet_index += 1;
             continue;
         };
 
-        // Handshake and cookie control traffic must not sit behind a large
-        // backlog of paced data packets. Classification is local only; the
-        // bytes sent on the wire are unchanged.
-        let is_control = PacketClassifier::from_config(&sockets.amnezia)
-            .classify(&packet.bytes)
-            .is_some_and(|classified| {
-                matches!(
-                    classified.msg_size,
-                    Some(HANDSHAKE_INIT_SIZE)
-                        | Some(HANDSHAKE_RESPONSE_SIZE)
-                        | Some(COOKIE_REPLY_SIZE)
-                )
-            });
-        if !is_control {
-            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
+        let batch_len = if socket.is_gso_enabled() {
+            gso_batch_len(&packets, packet_index)
+        } else {
+            0
+        };
+        if batch_len > 1 {
+            let batch = &packets[packet_index..packet_index + batch_len];
+            let total_size = batch.iter().map(|packet| packet.bytes.len()).sum();
+            let segment_size = packet.bytes.len() as u16;
+            let datagrams: Vec<&[u8]> = batch
+                .iter()
+                .map(|packet| packet.bytes.as_ref())
+                .collect();
+
+            // Account for the full burst before submitting it. GSO preserves
+            // each UDP boundary, but the kernel may emit all segments together.
+            sockets.pacer.wait(packet.endpoint, total_size).await;
+            match udp_gso::send_segment_batch(
+                socket.io.as_ref(),
+                packet.endpoint,
+                &datagrams,
+                segment_size,
+            )
+            .await
+            {
+                Ok(written) if written == total_size => {
+                    packet_index += batch_len;
+                    continue;
+                }
+                Ok(_) => {
+                    eprintln!("[awg-rust] UDP GSO socket accepted a partial super-packet");
+                    sockets.pacer.on_send_error(packet.endpoint);
+                    packet_index += batch_len;
+                    continue;
+                }
+                Err(error) => {
+                    if is_udp_gso_unavailable(&error) {
+                        socket.disable_gso(&error);
+                    } else {
+                        eprintln!("[awg-rust] UDP GSO send failed; retrying without offload: {error}");
+                    }
+
+                    // A failed GSO syscall must not lose a burst of transport
+                    // packets. Retry the same datagrams individually; the
+                    // aggregate pacing reservation above still accounts for
+                    // the bytes, and no UDP boundaries are changed.
+                    for packet in batch {
+                        send_udp_packet(sockets, socket, packet, false).await;
+                    }
+                    packet_index += batch_len;
+                    continue;
+                }
+            }
         }
 
-        match socket.send_to(&packet.bytes, packet.endpoint).await {
-            Ok(written) if written == packet.bytes.len() => {}
-            Ok(_) => {
-                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-                sockets.pacer.on_send_error(packet.endpoint);
-            }
-            Err(error) => {
-                eprintln!("[awg-rust] UDP send failed: {error}");
-                sockets.pacer.on_send_error(packet.endpoint);
-            }
+        send_udp_packet(sockets, socket, packet, true).await;
+        packet_index += 1;
+    }
+}
+
+async fn send_udp_packet(
+    sockets: &SocketSet,
+    socket: &UdpSocketEntry,
+    packet: &NetworkPacket,
+    apply_pacing: bool,
+) {
+    // Handshake and cookie control traffic must not sit behind a large
+    // backlog of paced data packets. Classification is local only; the bytes
+    // sent on the wire are unchanged.
+    let is_control = PacketClassifier::from_config(&sockets.amnezia)
+        .classify(&packet.bytes)
+        .is_some_and(|classified| {
+            matches!(
+                classified.msg_size,
+                Some(HANDSHAKE_INIT_SIZE)
+                    | Some(HANDSHAKE_RESPONSE_SIZE)
+                    | Some(COOKIE_REPLY_SIZE)
+            )
+        });
+    if apply_pacing && !is_control {
+        sockets
+            .pacer
+            .wait(packet.endpoint, packet.bytes.len())
+            .await;
+    }
+
+    match send_udp_to(socket.io.as_ref(), &packet.bytes, packet.endpoint).await {
+        Ok(written) if written == packet.bytes.len() => {}
+        Ok(_) => {
+            eprintln!("[awg-rust] UDP socket accepted a partial datagram");
+            sockets.pacer.on_send_error(packet.endpoint);
+        }
+        Err(error) => {
+            eprintln!("[awg-rust] UDP send failed: {error}");
+            sockets.pacer.on_send_error(packet.endpoint);
         }
     }
+}
+
+fn gso_batch_len(packets: &[NetworkPacket], start: usize) -> usize {
+    let Some(first) = packets.get(start) else {
+        return 0;
+    };
+    let segment_size = first.bytes.len();
+    if segment_size < MIN_SEGMENT_SIZE
+        || segment_size > udp_gso::MAX_UDP_PAYLOAD_SIZE
+        || !first.gso_eligible
+    {
+        return 0;
+    }
+
+    let mut count = 1;
+    let mut total_size = segment_size;
+    let mut saw_short_segment = false;
+    for packet in packets.iter().skip(start + 1).take(udp_gso::MAX_SEGMENTS - 1) {
+        if packet.endpoint != first.endpoint || saw_short_segment || !packet.gso_eligible {
+            break;
+        }
+
+        let size = packet.bytes.len();
+        if size < MIN_SEGMENT_SIZE || size > segment_size {
+            break;
+        }
+        let Some(next_total) = total_size.checked_add(size) else {
+            break;
+        };
+        if next_total > udp_gso::MAX_UDP_PAYLOAD_SIZE {
+            break;
+        }
+
+        total_size = next_total;
+        count += 1;
+        saw_short_segment = size < segment_size;
+    }
+
+    if count >= 2 { count } else { 0 }
+}
+
+fn is_gso_data_packet(packet: &[u8], config: &Amnezia3Config) -> bool {
+    packet.len() >= MIN_SEGMENT_SIZE
+        && PacketClassifier::from_config(config)
+            .classify(packet)
+            .is_some_and(|classified| classified.msg_size.is_none())
+}
+
+fn is_udp_gso_unavailable(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EINVAL)
+            | Some(libc::EIO)
+            | Some(libc::ENOPROTOOPT)
+            | Some(libc::EOPNOTSUPP)
+            | Some(libc::EPROTONOSUPPORT)
+            | Some(libc::ENOSYS)
+    ) || error.kind() == io::ErrorKind::Unsupported
 }
 
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
@@ -1276,6 +1507,92 @@ mod tests {
 
         if let Ok(ipv6) = bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true) {
             assert_eq!(ipv6.local_addr().unwrap().port(), listen_port);
+        }
+    }
+
+    #[test]
+    fn udp_gso_batches_only_full_transport_datagrams_for_one_endpoint() {
+        let endpoint = "192.0.2.1:51820".parse().unwrap();
+        let other_endpoint = "192.0.2.2:51820".parse().unwrap();
+        let packets = vec![
+            transport_network_packet(endpoint, 1420),
+            transport_network_packet(endpoint, 1420),
+            transport_network_packet(endpoint, 1200),
+            transport_network_packet(endpoint, 1420),
+        ];
+
+        // The shorter final datagram is legal, but a segment after it must
+        // start a new batch because UDP_SEGMENT can only shorten the tail.
+        assert_eq!(gso_batch_len(&packets, 0), 3);
+        assert_eq!(gso_batch_len(&packets, 3), 0);
+
+        let different_peer = vec![
+            transport_network_packet(endpoint, 1420),
+            transport_network_packet(other_endpoint, 1420),
+        ];
+        assert_eq!(gso_batch_len(&different_peer, 0), 0);
+    }
+
+    #[test]
+    fn udp_gso_obeys_segment_count_and_super_packet_limits() {
+        let endpoint = "192.0.2.1:51820".parse().unwrap();
+        let packets: Vec<_> = (0..udp_gso::MAX_SEGMENTS)
+            .map(|_| transport_network_packet(endpoint, 1200))
+            .collect();
+
+        // 55 * 1200 exceeds the IPv4 UDP payload ceiling, so at most 54
+        // datagrams fit even though the kernel permits up to 64 segments.
+        assert_eq!(gso_batch_len(&packets, 0), 54);
+    }
+
+    #[test]
+    fn udp_gso_only_marks_classified_transport_packets_as_eligible() {
+        let config = Amnezia3Config::default();
+        let endpoint = "192.0.2.1:51820".parse().unwrap();
+        let transport = transport_network_packet(endpoint, 1420);
+        assert!(is_gso_data_packet(&transport.bytes, &config));
+
+        let junk = junk_network_packet(endpoint, 1420);
+        assert!(!is_gso_data_packet(&junk.bytes, &config));
+
+        let queued = network_packets(Some(endpoint), vec![transport.bytes]);
+        assert_eq!(queued.len(), 1);
+        assert!(!queued[0].gso_eligible);
+    }
+
+    #[test]
+    fn udp_gso_rejects_small_or_unclassified_datagrams() {
+        let endpoint = "192.0.2.1:51820".parse().unwrap();
+        let small = vec![
+            transport_network_packet(endpoint, MIN_SEGMENT_SIZE - 1),
+            transport_network_packet(endpoint, MIN_SEGMENT_SIZE - 1),
+        ];
+        assert_eq!(gso_batch_len(&small, 0), 0);
+
+        let junk = vec![
+            junk_network_packet(endpoint, 1420),
+            junk_network_packet(endpoint, 1420),
+        ];
+        assert_eq!(gso_batch_len(&junk, 0), 0);
+    }
+
+    fn transport_network_packet(endpoint: SocketAddr, size: usize) -> NetworkPacket {
+        let mut bytes = vec![0; size];
+        bytes[..4].copy_from_slice(&4u32.to_le_bytes());
+        NetworkPacket {
+            bytes: Bytes::from(bytes),
+            endpoint,
+            gso_eligible: true,
+        }
+    }
+
+    fn junk_network_packet(endpoint: SocketAddr, size: usize) -> NetworkPacket {
+        let mut bytes = vec![0xa5; size];
+        bytes[..4].copy_from_slice(&0u32.to_le_bytes());
+        NetworkPacket {
+            bytes: Bytes::from(bytes),
+            endpoint,
+            gso_eligible: false,
         }
     }
 }
