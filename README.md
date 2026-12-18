@@ -2,7 +2,7 @@
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
 
-This is an Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg). The userspace tunnel engine is Rust: the AmneziaWG/WireGuard protocol and X25519 operations are provided by [awgtun](https://github.com/AYastrebov/awgtun), and the Android packet pumps use Tokio and `Bytes`. Android's `VpnService`, UI, and kernel-module/`awg-quick` integration remain platform glue.
+This is an Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg). The userspace tunnel engine is Rust: the AmneziaWG/WireGuard protocol and X25519 operations are provided by [awgtun](https://github.com/AYastrebov/awgtun), [tun-rs](https://github.com/tun-rs/tun-rs) wraps Android's detached `VpnService` descriptor for asynchronous TUN I/O, and [quinn-udp](https://github.com/quinn-rs/quinn/tree/main/quinn-udp) provides the UDP socket I/O and ancillary packet metadata path. Tokio and `Bytes` support the packet pumps; Android's `VpnService`, UI, and kernel-module/`awg-quick` integration remain platform glue. Quinn is used only for UDP I/O here, not as a QUIC transport.
 
 ## Building
 
