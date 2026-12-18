@@ -9,25 +9,35 @@ use awgtun::noise::{Packet, PacketClassifier, Tunn, TunnResult};
 use awgtun::x25519::{PublicKey, StaticSecret};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
+use quinn_udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
+use tun_rs::AsyncDevice;
 use zeroize::Zeroize;
 
 const MAX_PACKET_SIZE: usize = u16::MAX as usize;
 const MAX_UDP_PAYLOAD_SIZE: usize = 65_507;
+// Datagrams pulled from one UDP socket per readiness cycle. quinn-udp uses
+// recvmmsg here, and GRO (when the kernel supports it) may coalesce several
+// equal-size datagrams into a single slot; each slot is sized to hold the
+// largest datagram or GRO list the kernel can produce.
+const UDP_RECV_BATCH: usize = 8;
+// Upper bound on the datagrams merged into one GSO send, mirroring quinn's
+// own transmit cap so a train cannot outgrow the socket send buffer.
+const MAX_GSO_TRAIN: usize = 10;
 // Fixed WireGuard handshake-init/cookie-reply lengths before AWG padding.
 const HANDSHAKE_INIT_SIZE: usize = 148;
 const HANDSHAKE_RESPONSE_SIZE: usize = 92;
@@ -91,7 +101,6 @@ impl EngineRecord {
         let private_key = StaticSecret::from(parsed.private_key);
         parsed.private_key.zeroize();
         validate_buffer_requirements(&parsed.amnezia)?;
-        set_nonblocking(tun_fd.as_raw_fd()).map_err(|_| "unable to prepare TUN descriptor".to_owned())?;
 
         let local_public_key = PublicKey::from(&private_key);
         let rate_limiter = Arc::new(RateLimiter::new(&local_public_key, HANDSHAKE_RATE_LIMIT));
@@ -382,19 +391,6 @@ fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocke
     Ok(socket.into())
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    // The file descriptor is owned by the caller and remains open throughout
-    // this operation.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 fn next_peer_index(used: &mut HashSet<u32>) -> Result<u32, String> {
     for _ in 0..1024 {
         let index = getrandom::u32()
@@ -417,23 +413,79 @@ fn encode_hex(key: &[u8; 32]) -> String {
     output
 }
 
-fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
-    // SAFETY: OwnedFd holds the detached Android TUN descriptor. It remains
-    // the sole owner and is moved into AsyncFd, so the registered descriptor
-    // stays valid and unchanged until Tokio deregisters it.
-    unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
+/// A UDP socket driven by Tokio readiness, with quinn-udp's offload state
+/// (GSO/GRO, ECN and packet-info control messages) applied to the descriptor.
+struct AsyncUdpSocket {
+    io: UdpSocket,
+    state: UdpSocketState,
+}
+
+impl AsyncUdpSocket {
+    fn new(socket: StdUdpSocket) -> io::Result<Self> {
+        // UdpSocketState probes offload support, enables the receive-side
+        // control messages and switches the descriptor to non-blocking mode
+        // before Tokio takes over readiness registration.
+        let state = UdpSocketState::new(UdpSockRef::from(&socket))?;
+        let io = UdpSocket::from_std(socket)?;
+        Ok(Self { io, state })
+    }
+
+    /// The largest GSO train the platform currently accepts; 1 means offload
+    /// is unavailable or was disabled after a kernel refusal.
+    fn max_gso_segments(&self) -> usize {
+        self.state.max_gso_segments()
+    }
+
+    /// Receives up to `bufs.len()` datagrams in one syscall. GRO-capable
+    /// kernels may coalesce several equal-size datagrams into one slot; each
+    /// `RecvMeta` then describes that slot through `len` and `stride`.
+    async fn recv(
+        &self,
+        bufs: &mut [IoSliceMut<'_>],
+        metas: &mut [RecvMeta],
+    ) -> io::Result<usize> {
+        loop {
+            self.io.readable().await?;
+            match self
+                .io
+                .try_io(Interest::READABLE, || {
+                    self.state.recv(UdpSockRef::from(&self.io), bufs, metas)
+                })
+            {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+
+    /// Sends one transmit, waiting for writability instead of failing with
+    /// `WouldBlock`.
+    async fn send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        loop {
+            self.io.writable().await?;
+            match self
+                .io
+                .try_io(Interest::WRITABLE, || {
+                    self.state.try_send(UdpSockRef::from(&self.io), transmit)
+                })
+            {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
 struct SocketSet {
-    v4: Arc<UdpSocket>,
-    v6: Option<Arc<UdpSocket>>,
+    v4: Arc<AsyncUdpSocket>,
+    v6: Option<Arc<AsyncUdpSocket>>,
     amnezia: Amnezia3Config,
     pacer: Arc<UdpPacer>,
 }
 
 impl SocketSet {
-    fn for_address(&self, address: SocketAddr) -> Option<Arc<UdpSocket>> {
+    fn for_address(&self, address: SocketAddr) -> Option<Arc<AsyncUdpSocket>> {
         if address.is_ipv4() {
             Some(Arc::clone(&self.v4))
         } else {
@@ -450,8 +502,11 @@ async fn run_engine(
     mut stop: watch::Receiver<bool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
-    let tun = match register_tun(tun_fd) {
-        Ok(tun) => Arc::new(tun),
+    // SAFETY: the descriptor is the owned Android VpnService TUN fd that
+    // EngineRecord took over from JNI. tun-rs becomes its sole owner and
+    // closes it if adoption fails.
+    let tun = match unsafe { AsyncDevice::from_fd(tun_fd.into_raw_fd()) } {
+        Ok(device) => Arc::new(device),
         Err(error) => {
             let message = format!("failed to register TUN descriptor: {error}");
             eprintln!("[awg-rust] {message}");
@@ -460,7 +515,7 @@ async fn run_engine(
         }
     };
 
-    let udp4 = match UdpSocket::from_std(udp4_std) {
+    let udp4 = match AsyncUdpSocket::new(udp4_std) {
         Ok(socket) => Arc::new(socket),
         Err(error) => {
             let message = format!("failed to register IPv4 UDP socket: {error}");
@@ -469,7 +524,7 @@ async fn run_engine(
             return;
         }
     };
-    let udp6 = match udp6_std.map(UdpSocket::from_std).transpose() {
+    let udp6 = match udp6_std.map(AsyncUdpSocket::new).transpose() {
         Ok(socket) => socket.map(Arc::new),
         Err(error) => {
             let message = format!("failed to register IPv6 UDP socket: {error}");
@@ -507,7 +562,6 @@ async fn run_engine(
         Arc::clone(&state),
         Arc::clone(&tun_write_lock),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
-        BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     if let Some(udp6) = sockets.v6.as_ref() {
         tasks.spawn(network_to_tun(
@@ -516,7 +570,6 @@ async fn run_engine(
             Arc::clone(&tun),
             Arc::clone(&state),
             Arc::clone(&tun_write_lock),
-            BytesMut::with_capacity(MAX_PACKET_SIZE),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
         ));
     }
@@ -551,7 +604,7 @@ async fn run_engine(
 }
 
 async fn tun_to_network(
-    tun: Arc<AsyncFd<OwnedFd>>,
+    tun: Arc<AsyncDevice>,
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
     mut input: BytesMut,
@@ -561,7 +614,7 @@ async fn tun_to_network(
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let read = read_tun_packet(&tun, &mut input[..]).await?;
+        let read = tun.recv(&mut input[..]).await?;
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
@@ -572,25 +625,45 @@ async fn tun_to_network(
 }
 
 async fn network_to_tun(
-    socket: Arc<UdpSocket>,
+    socket: Arc<AsyncUdpSocket>,
     sockets: SocketSet,
-    tun: Arc<AsyncFd<OwnedFd>>,
+    tun: Arc<AsyncDevice>,
     state: Arc<Mutex<EngineState>>,
     tun_write_lock: Arc<AsyncMutex<()>>,
-    mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
-    input.resize(MAX_PACKET_SIZE, 0);
     output.resize(MAX_PACKET_SIZE, 0);
+    let mut buffer = vec![0u8; UDP_RECV_BATCH * MAX_PACKET_SIZE];
+    let mut metas = [RecvMeta::default(); UDP_RECV_BATCH];
 
     loop {
-        let (read, source) = socket.recv_from(&mut input[..]).await?;
-        let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
+        // quinn-udp fills several slots per recvmmsg/GRO cycle; the borrow of
+        // `buffer` ends with this block so the datagrams can be read next.
+        let received = {
+            let mut chunks = buffer.chunks_mut(MAX_PACKET_SIZE).map(IoSliceMut::new);
+            let mut bufs: [IoSliceMut<'_>; UDP_RECV_BATCH] =
+                std::array::from_fn(|_| chunks.next().expect("one slot per batch entry"));
+            socket.recv(&mut bufs, &mut metas).await?
+        };
 
-        send_network_packets(&sockets, actions.network).await;
+        for index in 0..received {
+            let meta = &metas[index];
+            let start = index * MAX_PACKET_SIZE;
+            // The kernel never reports more than one slot's worth of bytes;
+            // clamp anyway so a hostile or buggy source cannot panic the pump.
+            let payload = &buffer[start..start + meta.len.min(MAX_PACKET_SIZE)];
+            // A GRO list holds equal-size datagrams separated by `stride`,
+            // with only the trailing one allowed to be shorter.
+            let stride = meta.stride.max(1);
+            for datagram in payload.chunks(stride) {
+                let actions = decapsulate_packet(&state, meta.addr, datagram, &mut output[..]);
 
-        for packet in actions.tunnel {
-            write_tun_packet(&tun, &tun_write_lock, &packet).await?;
+                send_network_packets(&sockets, actions.network).await;
+
+                for packet in actions.tunnel {
+                    write_tun_packet(&tun, &tun_write_lock, &packet).await?;
+                }
+            }
         }
     }
 }
@@ -612,65 +685,20 @@ async fn tunnel_timers(
     }
 }
 
-async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<usize> {
-    loop {
-        let mut readiness = tun.readable().await?;
-        match readiness.try_io(|inner| {
-            let result = unsafe {
-                libc::read(
-                    inner.get_ref().as_raw_fd(),
-                    output.as_mut_ptr().cast(),
-                    output.len(),
-                )
-            };
-            if result < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(result as usize)
-            }
-        }) {
-            Ok(Ok(read)) => return Ok(read),
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => continue,
-        }
-    }
-}
-
 async fn write_tun_packet(
-    tun: &AsyncFd<OwnedFd>,
+    tun: &AsyncDevice,
     write_lock: &AsyncMutex<()>,
     packet: &[u8],
 ) -> io::Result<()> {
     let _write_guard = write_lock.lock().await;
-    loop {
-        let mut readiness = tun.writable().await?;
-        match readiness.try_io(|inner| {
-            let result = unsafe {
-                libc::write(
-                    inner.get_ref().as_raw_fd(),
-                    packet.as_ptr().cast(),
-                    packet.len(),
-                )
-            };
-            if result < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(result as usize)
-            }
-        }) {
-            Ok(Ok(written)) if written == packet.len() => return Ok(()),
-            Ok(Ok(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "TUN accepted a partial IP packet",
-                ));
-            }
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => continue,
-        }
+    let written = tun.send(packet).await?;
+    if written != packet.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "TUN accepted a partial IP packet",
+        ));
     }
+    Ok(())
 }
 
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
@@ -950,40 +978,95 @@ fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<Net
         .collect()
 }
 
+/// Handshake and cookie datagrams bypass the pacing queue. Classification is
+/// local only; the bytes sent on the wire are unchanged.
+fn is_control_packet(config: &Amnezia3Config, bytes: &[u8]) -> bool {
+    PacketClassifier::from_config(config)
+        .classify(bytes)
+        .is_some_and(|classified| {
+            matches!(
+                classified.msg_size,
+                Some(HANDSHAKE_INIT_SIZE)
+                    | Some(HANDSHAKE_RESPONSE_SIZE)
+                    | Some(COOKIE_REPLY_SIZE)
+            )
+        })
+}
+
 async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    for packet in packets {
+    let mut index = 0;
+    while index < packets.len() {
+        let packet = &packets[index];
         let Some(socket) = sockets.for_address(packet.endpoint) else {
+            index += 1;
             continue;
         };
 
-        // Handshake and cookie control traffic must not sit behind a large
-        // backlog of paced data packets. Classification is local only; the
-        // bytes sent on the wire are unchanged.
-        let is_control = PacketClassifier::from_config(&sockets.amnezia)
-            .classify(&packet.bytes)
-            .is_some_and(|classified| {
-                matches!(
-                    classified.msg_size,
-                    Some(HANDSHAKE_INIT_SIZE)
-                        | Some(HANDSHAKE_RESPONSE_SIZE)
-                        | Some(COOKIE_REPLY_SIZE)
-                )
-            });
+        let is_control = is_control_packet(&sockets.amnezia, &packet.bytes);
+        let segment_size = packet.bytes.len();
+
+        // Consecutive equal-size datagrams to one endpoint ride a single GSO
+        // sendmsg. Control traffic forms its own trains so latency-sensitive
+        // handshakes never wait behind paced data packets.
+        let mut train_len = 1;
+        while train_len < MAX_GSO_TRAIN && index + train_len < packets.len() {
+            let next = &packets[index + train_len];
+            if next.endpoint != packet.endpoint
+                || next.bytes.len() != segment_size
+                || is_control_packet(&sockets.amnezia, &next.bytes) != is_control
+            {
+                break;
+            }
+            train_len += 1;
+        }
+        let train_len = train_len.min(socket.max_gso_segments()).max(1);
+
+        let total_bytes: usize = packets[index..index + train_len]
+            .iter()
+            .map(|queued| queued.bytes.len())
+            .sum();
+
+        // A whole train is reserved from the pacer at once: quinn-udp emits
+        // its segments back to back, and the reservation keeps the average
+        // per-endpoint rate identical to per-packet pacing.
         if !is_control {
-            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
+            sockets.pacer.wait(packet.endpoint, total_bytes).await;
         }
 
-        match socket.send_to(&packet.bytes, packet.endpoint).await {
-            Ok(written) if written == packet.bytes.len() => {}
-            Ok(_) => {
-                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-                sockets.pacer.on_send_error(packet.endpoint);
+        let result = if train_len == 1 {
+            socket
+                .send(&Transmit {
+                    destination: packet.endpoint,
+                    ecn: None,
+                    contents: packet.bytes.as_ref(),
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .await
+        } else {
+            let mut train = Vec::with_capacity(total_bytes);
+            for queued in &packets[index..index + train_len] {
+                train.extend_from_slice(&queued.bytes);
             }
+            socket
+                .send(&Transmit {
+                    destination: packet.endpoint,
+                    ecn: None,
+                    contents: train.as_slice(),
+                    segment_size: Some(segment_size),
+                    src_ip: None,
+                })
+                .await
+        };
+
+        match result {
+            Ok(()) => {}
             Err(error) => {
                 eprintln!("[awg-rust] UDP send failed: {error}");
                 sockets.pacer.on_send_error(packet.endpoint);
             }
         }
+        index += train_len;
     }
 }
 
