@@ -11,11 +11,17 @@ crate-type = ["cdylib"]
 
 [dependencies]
 awgtun = { git = "https://github.com/AYastrebov/awgtun.git", rev = "738ce7e26b520dd621571e913a53bdc9795fc2f5", version = "=0.12.0" }
+bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 bytes = "1"
 getrandom = "0.4"
 jni = "0.21.1"
 libc = "0.2"
 parking_lot = "0.13"
+prost = "0.14"
+quick-xml = { version = "0.38", features = ["serialize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
 zeroize = "1"

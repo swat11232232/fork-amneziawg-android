@@ -1,4 +1,7 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::congestion::UdpPacer;
+use crate::frame::encode_frame;
+use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
 use awgtun::noise::rate_limiter::RateLimiter;
@@ -14,7 +17,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -27,6 +30,7 @@ const MAX_PACKET_SIZE: usize = u16::MAX as usize;
 const MAX_UDP_PAYLOAD_SIZE: usize = 65_507;
 // Fixed WireGuard handshake-init/cookie-reply lengths before AWG padding.
 const HANDSHAKE_INIT_SIZE: usize = 148;
+const HANDSHAKE_RESPONSE_SIZE: usize = 92;
 const COOKIE_REPLY_SIZE: usize = 64;
 // Inbound packets are checked once here for device-level peer routing and once
 // again inside Tunn::decapsulate. Double the upstream 100/s threshold so the
@@ -74,6 +78,11 @@ pub(crate) struct EngineRecord {
     runtime: Mutex<Option<Runtime>>,
     task: Mutex<Option<JoinHandle<()>>>,
     stop: Mutex<Option<watch::Sender<bool>>>,
+    // A new metadata identity is created for each actual engine start. The
+    // handle remains stable while the engine is running, and is discarded on
+    // stop together with the rest of the session state.
+    session: Mutex<Option<SessionMetadata>>,
+    session_sequence: Mutex<u64>,
 }
 
 impl EngineRecord {
@@ -177,6 +186,8 @@ impl EngineRecord {
             runtime: Mutex::new(None),
             task: Mutex::new(None),
             stop: Mutex::new(None),
+            session: Mutex::new(None),
+            session_sequence: Mutex::new(0),
         })
     }
 
@@ -193,6 +204,10 @@ impl EngineRecord {
             return false;
         };
         let udp6 = self.udp6.lock().take();
+
+        let peer_count = self.state.lock().peers.len();
+        *self.session.lock() = Some(SessionMetadata::new(peer_count));
+        *self.session_sequence.lock() = 0;
 
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -266,6 +281,34 @@ impl EngineRecord {
             .as_ref()
             .map(AsRawFd::as_raw_fd)
             .unwrap_or(-1)
+    }
+
+    fn session_id(&self) -> Option<String> {
+        let session = self.session.lock();
+        session
+            .as_ref()?
+            .uuid()
+            .ok()
+            .map(|id| id.to_string())
+    }
+
+    fn session_metadata(&self) -> Option<Vec<u8>> {
+        let session = self.session.lock();
+        session.as_ref().map(SessionMetadata::encode_protobuf)
+    }
+
+    fn session_frame(&self) -> Option<Vec<u8>> {
+        let session = self.session.lock();
+        let session = session.as_ref()?;
+        let id = session.uuid().ok()?;
+        let payload = session.encode_protobuf();
+        let sequence = {
+            let mut next = self.session_sequence.lock();
+            let current = *next;
+            *next = (*next).wrapping_add(1);
+            current
+        };
+        encode_frame(&payload, sequence, id).ok()
     }
 
     pub(crate) fn stats_as_uapi(&self) -> String {
@@ -385,6 +428,8 @@ fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
 struct SocketSet {
     v4: Arc<UdpSocket>,
     v6: Option<Arc<UdpSocket>>,
+    amnezia: Amnezia3Config,
+    pacer: Arc<UdpPacer>,
 }
 
 impl SocketSet {
@@ -434,7 +479,13 @@ async fn run_engine(
         }
     };
 
-    let sockets = SocketSet { v4: udp4, v6: udp6 };
+    let amnezia = state.lock().amnezia.clone();
+    let sockets = SocketSet {
+        v4: udp4,
+        v6: udp6,
+        amnezia,
+        pacer: Arc::new(UdpPacer::new()),
+    };
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
@@ -555,7 +606,8 @@ async fn tunnel_timers(
 
     loop {
         interval.tick().await;
-        let packets = update_timers(&state, &mut output[..]);
+        sockets.pacer.tick(Instant::now());
+        let packets = update_timers(&state, &sockets, &mut output[..]);
         send_network_packets(&sockets, packets).await;
     }
 }
@@ -839,13 +891,27 @@ fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> 
         })
 }
 
-fn update_timers(state: &Arc<Mutex<EngineState>>, output: &mut [u8]) -> Vec<NetworkPacket> {
+fn update_timers(
+    state: &Arc<Mutex<EngineState>>,
+    sockets: &SocketSet,
+    output: &mut [u8],
+) -> Vec<NetworkPacket> {
     let mut state = state.lock();
     state.rate_limiter.reset_count();
     let mut packets = Vec::new();
+    let now = Instant::now();
 
     for peer in &mut state.peers {
         let endpoint = peer.endpoint;
+        // awgtun exposes handshake RTT, downstream loss, and received-byte
+        // counters. They provide feedback without inventing UDP ACKs or
+        // changing the AmneziaWG wire format.
+        let (_, _, rx_bytes, loss, rtt) = peer.tunnel.stats();
+        if let Some(endpoint) = endpoint {
+            sockets
+                .pacer
+                .observe_peer(endpoint, rx_bytes, loss, rtt, now);
+        }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
             let packet = Bytes::copy_from_slice(packet);
             let mut queued = drain_peer_queue(&mut peer.tunnel);
@@ -889,10 +955,34 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
         let Some(socket) = sockets.for_address(packet.endpoint) else {
             continue;
         };
+
+        // Handshake and cookie control traffic must not sit behind a large
+        // backlog of paced data packets. Classification is local only; the
+        // bytes sent on the wire are unchanged.
+        let is_control = PacketClassifier::from_config(&sockets.amnezia)
+            .classify(&packet.bytes)
+            .is_some_and(|classified| {
+                matches!(
+                    classified.msg_size,
+                    Some(HANDSHAKE_INIT_SIZE)
+                        | Some(HANDSHAKE_RESPONSE_SIZE)
+                        | Some(COOKIE_REPLY_SIZE)
+                )
+            });
+        if !is_control {
+            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
+        }
+
         match socket.send_to(&packet.bytes, packet.endpoint).await {
             Ok(written) if written == packet.bytes.len() => {}
-            Ok(_) => eprintln!("[awg-rust] UDP socket accepted a partial datagram"),
-            Err(error) => eprintln!("[awg-rust] UDP send failed: {error}"),
+            Ok(_) => {
+                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
+                sockets.pacer.on_send_error(packet.endpoint);
+            }
+            Err(error) => {
+                eprintln!("[awg-rust] UDP send failed: {error}");
+                sockets.pacer.on_send_error(packet.endpoint);
+            }
         }
     }
 }
@@ -940,6 +1030,18 @@ pub(crate) fn socket_v6_fd(handle: i32) -> RawFd {
 
 pub(crate) fn stats_as_uapi(handle: i32) -> Option<String> {
     find(handle).map(|engine| engine.stats_as_uapi())
+}
+
+pub(crate) fn session_id(handle: i32) -> Option<String> {
+    find(handle).and_then(|engine| engine.session_id())
+}
+
+pub(crate) fn session_metadata(handle: i32) -> Option<Vec<u8>> {
+    find(handle).and_then(|engine| engine.session_metadata())
+}
+
+pub(crate) fn session_frame(handle: i32) -> Option<Vec<u8>> {
+    find(handle).and_then(|engine| engine.session_frame())
 }
 
 fn find(handle: i32) -> Option<Arc<EngineRecord>> {
