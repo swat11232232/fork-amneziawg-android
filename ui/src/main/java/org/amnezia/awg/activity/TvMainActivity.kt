@@ -36,7 +36,7 @@ import androidx.recyclerview.widget.GridLayoutManager.SpanSizeLookup
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import org.amnezia.awg.Application
 import org.amnezia.awg.R
-import org.amnezia.awg.backend.GoBackend
+import org.amnezia.awg.backend.RustBackend
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.databinding.Keyed
 import org.amnezia.awg.databinding.ObservableKeyedArrayList
@@ -156,8 +156,8 @@ class TvMainActivity : AppCompatActivity() {
                                 Log.e(TAG, message, e)
                             }
                         } else {
-                            if (Application.getBackend() is GoBackend) {
-                                val intent = GoBackend.VpnService.prepare(binding.root.context)
+                            if (Application.getBackend() is RustBackend) {
+                                val intent = RustBackend.VpnService.prepare(binding.root.context)
                                 if (intent != null) {
                                     pendingTunnel = item
                                     permissionActivityResultLauncher.launch(intent)

@@ -18,7 +18,7 @@ import org.amnezia.awg.Application
 import org.amnezia.awg.R
 import org.amnezia.awg.activity.BaseActivity
 import org.amnezia.awg.activity.BaseActivity.OnSelectedTunnelChangedListener
-import org.amnezia.awg.backend.GoBackend
+import org.amnezia.awg.backend.RustBackend
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.databinding.TunnelDetailFragmentBinding
 import org.amnezia.awg.databinding.TunnelListItemBinding
@@ -66,9 +66,9 @@ abstract class BaseFragment : Fragment(), OnSelectedTunnelChangedListener {
         } ?: return
         val activity = activity ?: return
         activity.lifecycleScope.launch {
-            if (Application.getBackend() is GoBackend) {
+            if (Application.getBackend() is RustBackend) {
                 try {
-                    val intent = GoBackend.VpnService.prepare(activity)
+                    val intent = RustBackend.VpnService.prepare(activity)
                     if (intent != null) {
                         pendingTunnel = tunnel
                         pendingTunnelUp = checked

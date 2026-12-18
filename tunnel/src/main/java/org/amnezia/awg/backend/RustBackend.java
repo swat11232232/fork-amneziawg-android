@@ -14,7 +14,6 @@ import android.util.Log;
 
 import org.amnezia.awg.backend.BackendException.Reason;
 import org.amnezia.awg.backend.Tunnel.State;
-import org.amnezia.awg.util.SharedLibraryLoader;
 import org.amnezia.awg.config.Config;
 import org.amnezia.awg.config.InetEndpoint;
 import org.amnezia.awg.config.InetNetwork;
@@ -35,16 +34,16 @@ import java.util.concurrent.TimeoutException;
 import androidx.annotation.Nullable;
 import androidx.collection.ArraySet;
 
-import static org.amnezia.awg.GoBackend.*;
+import static org.amnezia.awg.RustNative.*;
 
 /**
- * Implementation of {@link Backend} that uses the amneziawg-go userspace implementation to provide
+ * Implementation of {@link Backend} that uses the awgtun Rust userspace implementation to provide
  * AmneziaWG tunnels.
  */
 @NonNullForAll
-public final class GoBackend implements Backend {
+public final class RustBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
-    private static final String TAG = "AmneziaWG/GoBackend";
+    private static final String TAG = "AmneziaWG/RustBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
     private final Context context;
@@ -55,12 +54,11 @@ public final class GoBackend implements Backend {
     @Nullable private StatusCallback statusCallback;
 
     /**
-     * Public constructor for GoBackend.
+     * Public constructor for RustBackend.
      *
      * @param context An Android {@link Context}
      */
-    public GoBackend(final Context context) {
-        SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
+    public RustBackend(final Context context) {
         this.context = context;
     }
 
@@ -274,9 +272,9 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Get the version of the underlying amneziawg-go library.
+     * Get the version of the underlying Rust/awgtun library.
      *
-     * @return {@link String} value of the version of the amneziawg-go library.
+     * @return {@link String} value of the awgtun Rust library version.
      */
     @Override
     public String getVersion() {
@@ -370,7 +368,7 @@ public final class GoBackend implements Backend {
             }
 
             // Build config
-            final String goConfig = config.toAwgUserspaceString();
+            final String userspaceConfig = config.toAwgUserspaceString();
 
             // Create the vpn tunnel with android API
             final VpnService.Builder builder = service.getBuilder();
@@ -417,18 +415,34 @@ public final class GoBackend implements Backend {
             try (final ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null)
                     throw new BackendException(Reason.TUN_CREATION_ERROR);
-                Log.d(TAG, "Go backend " + awgVersion());
-                currentTunnelHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
+                Log.d(TAG, "Rust/awgtun backend " + awgVersion());
+                currentTunnelHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), userspaceConfig);
             }
             if (currentTunnelHandle < 0)
-                throw new BackendException(Reason.GO_ACTIVATION_ERROR_CODE, currentTunnelHandle);
+                throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, currentTunnelHandle);
+
+            boolean engineStarted = false;
+            try {
+                final int socketV4 = awgGetSocketV4(currentTunnelHandle);
+                if (socketV4 < 0 || !service.protect(socketV4))
+                    throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -2);
+
+                final int socketV6 = awgGetSocketV6(currentTunnelHandle);
+                if (socketV6 >= 0 && !service.protect(socketV6))
+                    throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -2);
+
+                if (!awgStart(currentTunnelHandle))
+                    throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -3);
+                engineStarted = true;
+            } finally {
+                if (!engineStarted) {
+                    awgTurnOff(currentTunnelHandle);
+                    currentTunnelHandle = -1;
+                }
+            }
 
             currentTunnel = tunnel;
             currentConfig = config;
-
-            service.protect(awgGetSocketV4(currentTunnelHandle));
-            service.protect(awgGetSocketV6(currentTunnelHandle));
-
             launchStatusJob();
         } else {
             if (currentTunnelHandle == -1) {
@@ -450,7 +464,7 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Callback for {@link GoBackend} that is invoked when {@link VpnService} is started by the
+     * Callback for {@link RustBackend} that is invoked when {@link VpnService} is started by the
      * system's Always-On VPN mode.
      */
     public interface AlwaysOnCallback {
@@ -487,10 +501,10 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * {@link android.net.VpnService} implementation for {@link GoBackend}
+     * {@link android.net.VpnService} implementation for {@link RustBackend}
      */
     public static class VpnService extends android.net.VpnService {
-        @Nullable private GoBackend owner;
+        @Nullable private RustBackend owner;
 
         public Builder getBuilder() {
             return new Builder();
@@ -530,7 +544,7 @@ public final class GoBackend implements Backend {
             return super.onStartCommand(intent, flags, startId);
         }
 
-        public void setOwner(final GoBackend owner) {
+        public void setOwner(final RustBackend owner) {
             this.owner = owner;
         }
     }

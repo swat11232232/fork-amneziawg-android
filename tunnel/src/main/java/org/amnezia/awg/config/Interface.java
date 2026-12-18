@@ -682,6 +682,9 @@ public final class Interface {
     public String toAwgUserspaceString() {
         final StringBuilder sb = new StringBuilder();
         sb.append("private_key=").append(keyPair.getPrivateKey().toHex()).append('\n');
+        // Keep awgtun's padding clamp aligned with the Android TUN interface;
+        // the previous userspace backend discovered this value from the device.
+        sb.append("mtu=").append(mtu.orElse(1280)).append('\n');
         listenPort.ifPresent(lp -> sb.append("listen_port=").append(lp).append('\n'));
         junkPacketCount.ifPresent(jc -> sb.append("jc=").append(jc).append('\n'));
         junkPacketMinSize.ifPresent(jmin -> sb.append("jmin=").append(jmin).append('\n'));
@@ -713,7 +716,7 @@ public final class Interface {
 
     /**
      * Converts awg-quick on/off (and 0/1/true/false) to UAPI 1/0.
-     * amneziawg-go uses {@code strconv.ParseBool} and rejects "on"/"off".
+     * Serialize booleans in the common UAPI form rather than preserving GUI aliases.
      */
     private static String toUapiBool(final String value) {
         if (value == null) {

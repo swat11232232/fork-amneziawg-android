@@ -5,11 +5,11 @@
 
 package org.amnezia.awg.crypto;
 
+import org.amnezia.awg.RustNative;
 import org.amnezia.awg.crypto.KeyFormatException.Type;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.Arrays;
 
 /**
@@ -178,30 +178,33 @@ public final class Key {
     }
 
     /**
-     * Generates a private key using the system's {@link SecureRandom} number generator.
+     * Generates a private key using awgtun's operating-system random source.
      *
      * @return a well-formed random private key
      */
     static Key generatePrivateKey() {
-        final SecureRandom secureRandom = new SecureRandom();
-        final byte[] privateKey = new byte[Format.BINARY.getLength()];
-        secureRandom.nextBytes(privateKey);
-        privateKey[0] &= 248;
-        privateKey[31] &= 127;
-        privateKey[31] |= 64;
-        return new Key(privateKey);
+        final byte[] generatedKey = RustNative.generatePrivateKey();
+        try {
+            return new Key(generatedKey);
+        } finally {
+            if (generatedKey != null)
+                Arrays.fill(generatedKey, (byte) 0);
+        }
     }
 
     /**
-     * Generates a public key from an existing private key.
+     * Generates a public key from an existing private key using awgtun's X25519 implementation.
      *
      * @param privateKey a private key
      * @return a well-formed public key that corresponds to the supplied private key
      */
     static Key generatePublicKey(final Key privateKey) {
-        final byte[] publicKey = new byte[Format.BINARY.getLength()];
-        Curve25519.eval(publicKey, 0, privateKey.getBytes(), null);
-        return new Key(publicKey);
+        final byte[] privateKeyBytes = privateKey.getBytes();
+        try {
+            return new Key(RustNative.derivePublicKey(privateKeyBytes));
+        } finally {
+            Arrays.fill(privateKeyBytes, (byte) 0);
+        }
     }
 
     @Override

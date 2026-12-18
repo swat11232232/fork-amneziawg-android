@@ -1,7 +1,8 @@
 name: Android build (signed AAB / debug APK)
-run-name: "Android • ${{ inputs.target }} • ${{ inputs.ref || github.ref_name }}"
+run-name: "Android • ${{ inputs.target || 'debug_apk' }} • ${{ inputs.ref || github.ref_name }}"
 
 on:
+  push:
   workflow_dispatch:
     inputs:
       target:
@@ -26,7 +27,7 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
       with:
-        ref: ${{ inputs.ref }}
+        ref: ${{ inputs.ref || github.sha }}
         submodules: recursive
         fetch-depth: 0
 
@@ -42,16 +43,75 @@ jobs:
     - name: Set up Android SDK
       uses: android-actions/setup-android@v3
       with:
-        # The legacy "tools" package (part of the action's default) was removed
-        # from Google's SDK repository; AGP downloads whatever else it needs.
-        packages: platform-tools
+        # AGP and cargo-ndk both need the NDK: AGP uses CMake for the kernel
+        # helper tools, while Cargo builds the Rust userspace engine.
+        packages: platform-tools ndk;26.1.10909125
+
+    - name: Export Android NDK path for Cargo
+      shell: bash
+      run: |
+        set -euo pipefail
+        SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+        NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
+        if [[ ! -d "${NDK_ROOT}" ]]; then
+          echo "Android NDK not found at ${NDK_ROOT}" >&2
+          exit 1
+        fi
+        echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
+
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+    - name: Install cargo-ndk
+      run: cargo install cargo-ndk --locked
+
+    - name: Test Rust engine
+      shell: bash
+      env:
+        CARGO_TERM_COLOR: never
+      run: |
+        set -euo pipefail
+        cargo test --manifest-path tunnel/rust/Cargo.toml --message-format short 2>&1 | tee "$RUNNER_TEMP/rust-test.log"
+
+    # Expose the useful compiler/test diagnostics as check annotations so they
+    # remain visible even when a runner log cannot be downloaded.
+    - name: Report Rust test diagnostics
+      if: failure()
+      shell: bash
+      run: |
+        python3 - "$RUNNER_TEMP/rust-test.log" <<'PY'
+        import pathlib
+        import re
+        import sys
+
+        log_path = pathlib.Path(sys.argv[1])
+        if not log_path.exists():
+            raise SystemExit(0)
+
+        lines = log_path.read_text(errors="replace").splitlines()
+        pattern = re.compile(
+            r"(?:^|:\s)(?:error(?:\[E\d+\])?|warning(?:\[W\d+\])?):"
+            r"|^test .* FAILED$|^---- .* stdout ----$|^thread .* panicked"
+            r"|^failures:$|^caused by:"
+        )
+        diagnostics = [line.strip() for line in lines if pattern.search(line)]
+        if not diagnostics:
+            diagnostics = lines[-20:]
+        for line in diagnostics[-20:]:
+            message = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=Rust test diagnostic::{message}")
+        PY
 
     - name: Configure build
       id: cfg
       shell: bash
+      env:
+        BUILD_TARGET: ${{ inputs.target || 'debug_apk' }}
       run: |
         set -euo pipefail
-        case "${{ inputs.target }}" in
+        case "${BUILD_TARGET}" in
           release_aab)
             echo "gradle_task=bundleRelease" >> "$GITHUB_OUTPUT"
             echo "kind=aab" >> "$GITHUB_OUTPUT"
@@ -89,7 +149,34 @@ jobs:
       run: |
         set -euo pipefail
         chmod +x ./gradlew
-        ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }}
+        ./gradlew --no-daemon --stacktrace --console=plain ${{ steps.cfg.outputs.gradle_task }} 2>&1 | tee "$RUNNER_TEMP/gradle-build.log"
+
+    - name: Report Android build diagnostics
+      if: failure()
+      shell: bash
+      run: |
+        python3 - "$RUNNER_TEMP/gradle-build.log" <<'PY'
+        import pathlib
+        import re
+        import sys
+
+        log_path = pathlib.Path(sys.argv[1])
+        if not log_path.exists():
+            raise SystemExit(0)
+
+        lines = log_path.read_text(errors="replace").splitlines()
+        pattern = re.compile(
+            r"^FAILURE:|^\* What went wrong:|^Execution failed for task|"
+            r"^Could not |^Caused by:|^e: |^error:|^\* Exception is:|"
+            r"^BUILD FAILED|^> "
+        )
+        diagnostics = [line.strip() for line in lines if pattern.search(line)]
+        if not diagnostics:
+            diagnostics = lines[-30:]
+        for line in diagnostics[-20:]:
+            message = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=Android build diagnostic::{message}")
+        PY
 
     - name: Locate built artifact
       id: locate
