@@ -30,6 +30,7 @@ val buildRustAndroid by tasks.registering(Exec::class) {
     )
     inputs.files(
         fileTree("rust/src"),
+        fileTree("rust/proto"),
         file("rust/Cargo.toml"),
         fileTree("rust/.cargo"),
         fileTree("rust") { include("Cargo.lock") }
@@ -50,6 +51,7 @@ val buildRustHostForTests by tasks.registering(Exec::class) {
     commandLine("cargo", "build", "--manifest-path", file("rust/Cargo.toml").absolutePath, "--release")
     inputs.files(
         fileTree("rust/src"),
+        fileTree("rust/proto"),
         file("rust/Cargo.toml"),
         fileTree("rust/.cargo"),
         fileTree("rust") { include("Cargo.lock") }

@@ -20,3 +20,20 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
 The Gradle build compiles the Rust JNI library for all four Android ABIs and packages it with the tunnel library. JVM unit tests also build the host Rust library so key/config tests can exercise the same awgtun X25519 implementation.
 
 macOS users may need [flock(1)](https://github.com/discoteq/flock).
+
+## Autonomous Rust fast path
+
+The userspace engine now includes four related, autonomous mechanisms:
+
+- **BBR-like UDP pacing** (`tunnel/rust/src/congestion.rs`): each peer endpoint has its own Startup/Drain/ProbeBW/ProbeRTT-style controller. It uses awgtun's handshake RTT, downstream loss estimate, and received-byte counters; no sysctl, root operation, or manual tuning is required. UDP has no per-packet ACK equivalent in this engine, so this is deliberately a BBR-inspired approximation, not the Linux TCP BBR algorithm. Handshake and cookie control datagrams bypass the data pacing queue, and packet bytes are not modified.
+- **Protobuf session metadata** (`tunnel/rust/proto/session.proto` and `src/session.rs`): a small `SessionMetadata` message contains a 16-byte UUIDv4, creation time, and peer count. Runtime JSON and XML inputs are converted to the same canonical Protobuf payload. `RustNative.awgMetadataFromJson` and `awgMetadataFromXml` expose the conversion to Android; `awgGetSessionMetadata` returns the current session's payload.
+- **Zero-copy AWGF framing** (`src/frame.rs`): a 36-byte, alignment-one header with explicit little-endian lengths and a borrowed payload view. `bytemuck` checks the cast, and `parse_prefix` supports concatenated frames without copying the Protobuf payload. `RustNative.awgGetSessionFrame` returns this framed representation; `awgDecodeSessionFrame` validates both UUIDs and decodes the borrowed payload. AWGF is an auxiliary metadata format and is **not** inserted into AmneziaWG/WireGuard packets.
+- **Per-session UUIDv4**: `SessionMetadata::new` calls `Uuid::new_v4()` when an engine is actually started. `RustNative.awgGetSessionId` exposes the canonical UUID string; stopping and starting a tunnel creates a new identity.
+
+A metadata JSON document looks like:
+
+```json
+{"sessionId":"00112233-4455-4677-8899-aabbccddeeff","createdAtUnixMs":1700000000123,"peerCount":2}
+```
+
+The equivalent XML root is `<session>` with `sessionId`, `createdAtUnixMs`, and `peerCount` elements. Snake-case field aliases are accepted as well. UUIDs supplied to the text codecs must be version 4; newly started tunnel sessions always generate their own.
