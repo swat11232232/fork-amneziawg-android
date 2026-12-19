@@ -260,7 +260,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgVersion<'local>(
     env.new_string(concat!(
         "awg-rust ",
         env!("CARGO_PKG_VERSION"),
-        " / awgtun 0.12.0 / tun-rs + quinn-udp I/O / ConnectRPC session service"
+        " / awgtun 0.12.0 / AsyncFd + quinn-udp I/O / ConnectRPC session service"
     ))
         .map(JString::into_raw)
         .unwrap_or(ptr::null_mut())

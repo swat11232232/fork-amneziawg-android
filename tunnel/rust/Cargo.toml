@@ -36,10 +36,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
-# TUN data path: only the Tokio async device adopted from Android's
-# VpnService fd is used. No address-management: Android owns the interface
-# addresses/routes/MTU, tun-rs must not try to configure them.
-tun-rs = { version = "2", default-features = false, features = ["async"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 

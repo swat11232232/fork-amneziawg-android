@@ -14,16 +14,16 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::os::fd::{AsFd, AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
-use tun_rs::AsyncDevice;
 use zeroize::Zeroize;
 
 const MAX_PACKET_SIZE: usize = u16::MAX as usize;
@@ -108,9 +108,7 @@ impl EngineRecord {
         let private_key = StaticSecret::from(parsed.private_key);
         parsed.private_key.zeroize();
         validate_buffer_requirements(&parsed.amnezia)?;
-        // The TUN descriptor stays blocking here: nobody touches it until
-        // tun-rs adopts it inside the runtime, and adoption (not a manual
-        // fcntl) is what switches it to nonblocking mode.
+        set_nonblocking(tun_fd.as_raw_fd()).map_err(|_| "unable to prepare TUN descriptor".to_owned())?;
 
         let local_public_key = PublicKey::from(&private_key);
         let rate_limiter = Arc::new(RateLimiter::new(&local_public_key, HANDSHAKE_RATE_LIMIT));
@@ -281,8 +279,8 @@ impl EngineRecord {
         if let Some(runtime) = runtime {
             if let Some(task) = task {
                 // Bounded wait: a wedged engine task must not wedge
-                // teardown forever. Until the runtime (and the tun-rs
-                // device holding the TUN descriptor) is actually dropped,
+                // teardown forever. Until the runtime (and the TUN
+                // descriptor it owns) is actually dropped,
                 // the Android TUN interface stays established — the VPN
                 // key icon remains and every route points into a dead
                 // tunnel. After the grace window, force the runtime down
@@ -402,24 +400,34 @@ fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocke
     Ok(socket.into())
 }
 
-/// Adopt the Android `VpnService` TUN descriptor as a tun-rs async device.
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // The file descriptor is owned by the caller and remains open throughout
+    // this operation.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Register the Android `VpnService` TUN descriptor with Tokio's reactor.
 ///
-/// This replaces the previous hand-rolled `AsyncFd<OwnedFd>` registration
-/// plus raw `libc::read`/`libc::write` pump: tun-rs owns the descriptor,
-/// its nonblocking setup, and its readiness handling. `DeviceBuilder` is
-/// deliberately not used — on Android the interface itself (name, addresses,
-/// routes, MTU) is created by `VpnService.Builder` in Java, and there is no
-/// `/dev/net/tun` to open from Rust.
-fn adopt_tun(tun_fd: OwnedFd) -> io::Result<AsyncDevice> {
-    // SAFETY: `tun_fd` is the detached fd from
-    // `VpnService.Builder.establish().detachFd()`, transferred to Rust at
-    // the JNI boundary (see `jni::awgTurnOn`), so this is its sole owner.
-    // `into_raw_fd` moves that ownership into tun-rs; if adoption fails,
-    // tun-rs documentation states ownership was transferred on call, so
-    // the descriptor is closed exactly once and never double-closed here.
-    // Android TUN fds use raw-IP framing (`IFF_NO_PI`, no `IFF_VNET_HDR`),
-    // which is the framing `from_fd` requires on Linux/Android.
-    unsafe { AsyncDevice::from_fd(tun_fd.into_raw_fd()) }
+/// The descriptor arrives detached (`VpnService.Builder.establish()
+/// .detachFd()`, transferred at the JNI boundary — see `jni::awgTurnOn`)
+/// and is switched to nonblocking mode in `EngineRecord::new` before it
+/// gets here. Reads/writes go through raw `libc::read`/`libc::write` on
+/// readiness (see `read_tun_packet`/`write_tun_packet`): this direct
+/// AsyncFd pump is deliberately preferred over a TUN abstraction layer —
+/// when teardown drops the registration, the OwnedFd is closed exactly
+/// once and the interface (and its status-bar icon) goes away with it.
+fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: OwnedFd holds the detached Android TUN descriptor. It remains
+    // the sole owner and is moved into AsyncFd, so the registered descriptor
+    // stays valid and unchanged until Tokio deregisters it.
+    unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
 }
 
 fn next_peer_index(used: &mut HashSet<u32>) -> Result<u32, String> {
@@ -736,14 +744,14 @@ async fn run_engine(
     mut stop: watch::Receiver<bool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
-    // Adopting the TUN and configuring the quinn-udp sockets happens here,
-    // inside the Tokio runtime spawned by `start`: both tun-rs'
-    // `AsyncDevice` and Tokio's socket registration are runtime-bound, and
-    // the startup oneshot below reports any failure back to that caller.
-    let tun = match adopt_tun(tun_fd) {
+    // Registering the TUN and configuring the quinn-udp sockets happens
+    // here, inside the Tokio runtime spawned by `start`: Tokio's reactor
+    // registration is runtime-bound, and the startup oneshot below reports
+    // any failure back to that caller.
+    let tun = match register_tun(tun_fd) {
         Ok(tun) => Arc::new(tun),
         Err(error) => {
-            let message = format!("failed to adopt TUN descriptor: {error}");
+            let message = format!("failed to register TUN descriptor: {error}");
             eprintln!("[awg-rust] {message}");
             let _ = startup.send(Err(message));
             return;
@@ -875,7 +883,7 @@ async fn run_engine(
 }
 
 async fn tun_to_network(
-    tun: Arc<AsyncDevice>,
+    tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
     outbound: Outbound,
     mut input: BytesMut,
@@ -886,22 +894,7 @@ async fn tun_to_network(
 
     let mut logged_first_packet = false;
     loop {
-        // tun-rs awaits readiness internally, so WouldBlock/Interrupted
-        // should never surface; retrying them anyway is free insurance
-        // against a platform readiness edge case killing the whole engine
-        // (and with it any chance of completing the handshake).
-        let read = match tun.recv(&mut input[..]).await {
-            Ok(read) => read,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
+        let read = read_tun_packet(&tun, &mut input[..]).await?;
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
@@ -939,7 +932,7 @@ fn collect_packet_actions(
 async fn network_to_tun(
     socket: Arc<QuinnSocket>,
     outbound: Outbound,
-    tun: Arc<AsyncDevice>,
+    tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
     tun_write_lock: Arc<AsyncMutex<()>>,
     mut input: BytesMut,
@@ -1045,42 +1038,70 @@ async fn tunnel_timers(
     }
 }
 
+async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let mut readiness = tun.readable().await?;
+        match readiness.try_io(|inner| {
+            let result = unsafe {
+                libc::read(
+                    inner.get_ref().as_raw_fd(),
+                    output.as_mut_ptr().cast(),
+                    output.len(),
+                )
+            };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(result as usize)
+            }
+        }) {
+            Ok(Ok(read)) => return Ok(read),
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => continue,
+        }
+    }
+}
+
 async fn write_tun_packet(
-    tun: &AsyncDevice,
+    tun: &AsyncFd<OwnedFd>,
     write_lock: &AsyncMutex<()>,
     packet: &[u8],
 ) -> io::Result<()> {
     // Serialise writers: the IPv4 and IPv6 receive tasks share one device,
-    // and tun-rs (like Tokio readiness generally) only wakes the most
-    // recent waiter per direction, so concurrent `send` calls could lose
-    // wakeups. One writer at a time keeps `send` straightforwardly correct.
+    // and Tokio readiness only wakes the most recent waiter per direction,
+    // so concurrent writes could lose wakeups. One writer at a time keeps
+    // writes straightforwardly correct.
     let _write_guard = write_lock.lock().await;
-    // tun-rs awaits writability internally; retry a surfaced
-    // WouldBlock/Interrupted (with a breath between attempts) rather than
-    // letting it tear down the receive task and the whole engine.
-    let written = loop {
-        match tun.send(packet).await {
-            Ok(written) => break written,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                time::sleep(Duration::from_millis(1)).await;
+    loop {
+        let mut readiness = tun.writable().await?;
+        match readiness.try_io(|inner| {
+            let result = unsafe {
+                libc::write(
+                    inner.get_ref().as_raw_fd(),
+                    packet.as_ptr().cast(),
+                    packet.len(),
+                )
+            };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(result as usize)
             }
-            Err(error) => return Err(error),
+        }) {
+            Ok(Ok(written)) if written == packet.len() => return Ok(()),
+            Ok(Ok(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "TUN accepted a partial IP packet",
+                ));
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => continue,
         }
-    };
-    if written != packet.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::WriteZero,
-            "TUN accepted a partial IP packet",
-        ));
     }
-    Ok(())
 }
-
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
     let Some(destination) = Tunn::dst_address(packet) else {
         return Vec::new();
