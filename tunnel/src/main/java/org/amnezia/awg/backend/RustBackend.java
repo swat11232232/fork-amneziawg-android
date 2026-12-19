@@ -43,12 +43,6 @@ import static org.amnezia.awg.RustNative.*;
 @NonNullForAll
 public final class RustBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
-    // Upper bound for the post-start handshake wait in launchStatusJob():
-    // roughly WireGuard's own handshake-attempt window (REKEY_ATTEMPT_TIME).
-    // A healthy tunnel handshakes in seconds even on lossy links; if this
-    // expires, the packet path is broken and the tunnel is torn down with an
-    // error instead of spinning on "Connecting..." forever.
-    private static final long HANDSHAKE_TIMEOUT_MS = 90_000L;
     private static final String TAG = "AmneziaWG/RustBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
@@ -216,28 +210,14 @@ public final class RustBackend implements Backend {
         this.statusCallback = callback;
     }
 
-    /** One-line tx/rx summary for handshake diagnostics in logcat. */
-    private String describeStats() {
-        try {
-            final Statistics stats = getStatistics(currentTunnel);
-            return stats == null ? "(no stats)" : "tx=" + stats.totalTx() + " rx=" + stats.totalRx();
-        } catch (final Exception e) {
-            return "(stats unavailable: " + e + ")";
-        }
-    }
-
     /**
      * Launch a background thread to poll handshake status and determine connection state.
      * This is called after tunnel creation to wait for the first successful handshake.
-     * The wait is bounded by {@link #HANDSHAKE_TIMEOUT_MS}: on expiry the tunnel is
-     * torn down instead of leaving the UI on "Connecting..." forever.
      */
     private void launchStatusJob() {
         stopStatusJob();
         Log.d(TAG, "Launch status job");
         statusThread = new Thread(() -> {
-            final long startedAtNs = System.nanoTime();
-            long nextProgressLogAtMs = 15_000L;
             while (!Thread.currentThread().isInterrupted()) {
                 final long lastHandshake = getLastHandshake(currentTunnel);
 
@@ -247,7 +227,20 @@ public final class RustBackend implements Backend {
                     break;
                 }
 
-                // Only positive handshake time indicates successful connection.
+                // 0 means no handshake yet, wait and retry
+                if (lastHandshake == 0L) {
+                    try {
+                        Thread.sleep(1000);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    continue;
+                }
+
+                // Only positive handshake time indicates successful connection
+                // -1 may be returned if unable to parse output (doesn't mean no connection)
+                // -2 indicates command execution error (also doesn't mean no connection)
                 if (lastHandshake > 0L) {
                     if (statusCallback != null) {
                         statusCallback.onStatusChanged(true);
@@ -255,31 +248,7 @@ public final class RustBackend implements Backend {
                     break;
                 }
 
-                // 0 = no handshake yet; -1/-2 = stats temporarily unavailable.
-                // Neither may wait forever: bound the total wait and fail
-                // loudly (logcat + tunnel teardown) instead of leaving the
-                // UI on "Connecting..." indefinitely. The tx/rx counters in
-                // the log line show whether datagrams flow at all:
-                // tx>0/rx=0 means the server never answered, rx>0 means
-                // packets arrive but the handshake does not complete.
-                final long elapsedMs = (System.nanoTime() - startedAtNs) / 1_000_000L;
-                if (elapsedMs >= HANDSHAKE_TIMEOUT_MS) {
-                    Log.e(TAG, "Handshake not established after " + elapsedMs + " ms"
-                            + " (lastHandshake=" + lastHandshake + "); tearing the tunnel down. "
-                            + describeStats());
-                    try {
-                        setStateInternal(currentTunnel, null, State.DOWN);
-                    } catch (final Exception e) {
-                        Log.e(TAG, "Failed to tear down tunnel after handshake timeout", e);
-                    }
-                    break;
-                }
-                if (elapsedMs >= nextProgressLogAtMs) {
-                    nextProgressLogAtMs = elapsedMs + 15_000L;
-                    Log.w(TAG, "Still connecting after " + elapsedMs + " ms"
-                            + " (lastHandshake=" + lastHandshake + ") " + describeStats());
-                }
-
+                // For -1 or -2, retry after delay instead of reporting disconnected
                 try {
                     Thread.sleep(1000);
                 } catch (final InterruptedException e) {
@@ -346,21 +315,6 @@ public final class RustBackend implements Backend {
             setStateInternal(tunnel, null, State.DOWN);
         }
         return getState(tunnel);
-    }
-
-    /**
-     * Best-effort stop of the {@link VpnService} instance, used on teardown so the
-     * service does not outlive the tunnel. The TUN interface itself is removed by
-     * closing its descriptor inside {@code awgTurnOff}; this only guarantees the
-     * service does not linger afterwards.
-     */
-    private void stopVpnService() {
-        try {
-            vpnService.get(2, TimeUnit.SECONDS).stopSelf();
-        } catch (final Exception ignored) {
-            // Already stopped/destroyed or never started: nothing left to do
-            // (teardown of the interface itself already happened above).
-        }
     }
 
     private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state)
@@ -500,13 +454,10 @@ public final class RustBackend implements Backend {
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
+            awgTurnOff(handleToClose);
             try {
-                awgTurnOff(handleToClose);
-            } finally {
-                // Even if native teardown misbehaves, the service must not
-                // linger holding the VPN session (and its key icon) open.
-                stopVpnService();
-            }
+                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
+            } catch (final TimeoutException ignored) { }
         }
 
         tunnel.onStateChange(state);

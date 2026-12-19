@@ -1,5 +1,6 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
 use crate::congestion::UdpPacer;
+use crate::frame::encode_frame;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
@@ -8,20 +9,19 @@ use awgtun::noise::{Packet, PacketClassifier, Tunn, TunnResult};
 use awgtun::x25519::{PublicKey, StaticSecret};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
-use quinn_udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io::{self, IoSliceMut};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use zeroize::Zeroize;
@@ -37,16 +37,6 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
-// Stream IDs for the internal UDP multiplexer (see StreamQueues). Peer
-// streams use the peer's index in EngineState::peers; this reserved ID is
-// the connection-level control stream for datagrams produced before a peer
-// is known (device-level cookie replies). It never appears on the wire.
-const CONTROL_STREAM_ID: u32 = u32::MAX;
-// Connection-level flow-control window of the multiplexer: at most this
-// many framed packets may be queued between producers and the socket.
-// Producers (TUN pump, timers, receive tasks) block when it is full, which
-// propagates backpressure to the TUN instead of dropping packets silently.
-const MUX_CHANNEL_CAPACITY: usize = 1024;
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -70,13 +60,6 @@ struct EngineState {
 struct NetworkPacket {
     bytes: Bytes,
     endpoint: SocketAddr,
-    // Internal multiplexer stream this frame belongs to (peer index, or
-    // CONTROL_STREAM_ID). Local scheduling metadata only; never serialised.
-    stream_id: u32,
-    // Handshake/cookie control traffic, classified at submit time. Control
-    // frames bypass pacing (as before) and jump the mux queue, like
-    // QUIC/HTTP-3 control and ACK traffic ahead of bulk stream data.
-    control: bool,
 }
 
 #[derive(Default)]
@@ -278,18 +261,9 @@ impl EngineRecord {
         let task = self.task.lock().take();
         if let Some(runtime) = runtime {
             if let Some(task) = task {
-                // Bounded wait: a wedged engine task must not wedge
-                // teardown forever. Until the runtime (and the TUN
-                // descriptor it owns) is actually dropped,
-                // the Android TUN interface stays established — the VPN
-                // key icon remains and every route points into a dead
-                // tunnel. After the grace window, force the runtime down
-                // in the background instead of waiting indefinitely.
-                let _ = runtime.block_on(async {
-                    let _ = time::timeout(Duration::from_secs(5), task).await;
-                });
+                let _ = runtime.block_on(task);
             }
-            runtime.shutdown_background();
+            runtime.shutdown_timeout(Duration::from_secs(2));
         }
     }
 
@@ -309,24 +283,32 @@ impl EngineRecord {
             .unwrap_or(-1)
     }
 
-    fn session_snapshot(&self) -> Option<SessionMetadata> {
-        self.session.lock().clone()
+    fn session_id(&self) -> Option<String> {
+        let session = self.session.lock();
+        session
+            .as_ref()?
+            .uuid()
+            .ok()
+            .map(|id| id.to_string())
     }
 
-    /// Clone the current session metadata together with the next
-    /// stream sequence number (handed out monotonically, starting at
-    /// 0, exactly as the former AWGF frame header did).
-    fn session_stream_snapshot(&self) -> Option<(SessionMetadata, u64)> {
+    fn session_metadata(&self) -> Option<Vec<u8>> {
         let session = self.session.lock();
-        let metadata = session.as_ref()?.clone();
-        metadata.validate().ok()?;
+        session.as_ref().map(SessionMetadata::encode_protobuf)
+    }
+
+    fn session_frame(&self) -> Option<Vec<u8>> {
+        let session = self.session.lock();
+        let session = session.as_ref()?;
+        let id = session.uuid().ok()?;
+        let payload = session.encode_protobuf();
         let sequence = {
             let mut next = self.session_sequence.lock();
             let current = *next;
             *next = (*next).wrapping_add(1);
             current
         };
-        Some((metadata, sequence))
+        encode_frame(&payload, sequence, id).ok()
     }
 
     pub(crate) fn stats_as_uapi(&self) -> String {
@@ -413,23 +395,6 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Register the Android `VpnService` TUN descriptor with Tokio's reactor.
-///
-/// The descriptor arrives detached (`VpnService.Builder.establish()
-/// .detachFd()`, transferred at the JNI boundary — see `jni::awgTurnOn`)
-/// and is switched to nonblocking mode in `EngineRecord::new` before it
-/// gets here. Reads/writes go through raw `libc::read`/`libc::write` on
-/// readiness (see `read_tun_packet`/`write_tun_packet`): this direct
-/// AsyncFd pump is deliberately preferred over a TUN abstraction layer —
-/// when teardown drops the registration, the OwnedFd is closed exactly
-/// once and the interface (and its status-bar icon) goes away with it.
-fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
-    // SAFETY: OwnedFd holds the detached Android TUN descriptor. It remains
-    // the sole owner and is moved into AsyncFd, so the registered descriptor
-    // stays valid and unchanged until Tokio deregisters it.
-    unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
-}
-
 fn next_peer_index(used: &mut HashSet<u32>) -> Result<u32, String> {
     for _ in 0..1024 {
         let index = getrandom::u32()
@@ -452,288 +417,29 @@ fn encode_hex(key: &[u8; 32]) -> String {
     output
 }
 
-/// One peer-facing UDP socket: Tokio owns readiness and the fd (which Java
-/// must be able to `VpnService.protect()` before the engine starts), while
-/// quinn-udp owns the actual send/receive syscalls.
-///
-/// `UdpSocketState::new` configures the socket for the datagram path
-/// (nonblocking, `IP_PKTINFO`/`IPV6_RECVPKTINFO`, ECN receive flags, and
-/// `UDP_GRO` where the kernel supports it). That is the whole point of
-/// adopting quinn-udp instead of calling
-/// `tokio::net::UdpSocket::send_to`/`recv_from`: batched `recvmmsg`,
-/// packet-info control messages, and GRO coalescing.
-///
-/// One thing quinn-udp sets up — `IP_PMTUDISC_PROBE` (plus `IPV6_DONTFRAG`
-/// on IPv6 sockets), designed for QUIC's packetization-layer PMTU probing —
-/// is explicitly undone in `QuinnSocket::new`; see
-/// [`QuinnSocket::disable_pmtudisc_probe`].
-struct QuinnSocket {
-    io: Arc<UdpSocket>,
-    state: UdpSocketState,
-}
-
-impl QuinnSocket {
-    fn new(io: Arc<UdpSocket>) -> io::Result<Self> {
-        let state = UdpSocketState::new(UdpSockRef::from(&*io))?;
-        let socket = Self { io, state };
-        socket.disable_pmtudisc_probe()?;
-        socket.disable_udp_gro();
-        Ok(socket)
-    }
-
-    /// Undo quinn-udp's PMTU-probing socket options.
-    ///
-    /// `IP_PMTUDISC_PROBE` means "set DF but ignore path MTU" (ip(7)): the
-    /// kernel neither fragments an oversized datagram nor reports EMSGSIZE
-    /// against the cached PMTU — it sends it with DF=1 and relies on ICMP
-    /// "fragmentation needed" to shrink the path MTU. Where that ICMP is
-    /// filtered (common on mobile/carrier paths) an oversized datagram is
-    /// silently blackholed, and one bigger than the link MTU fails outright
-    /// with EMSGSIZE. AmneziaWG routinely produces such datagrams —
-    /// handshake/junk/padding sizes are configuration, not bounded by the
-    /// 1280-byte inner MTU — so leaving PROBE in place can keep a tunnel
-    /// from ever completing its handshake. QUIC wants PROBE because it
-    /// probes and sizes its own packets (RFC 9000 §14 / DPLPMTUD); a
-    /// WireGuard engine must not inherit that.
-    ///
-    /// Resetting to `IP_PMTUDISC_DONT` restores plain UDP/WireGuard
-    /// behaviour: DF=0, no kernel PMTUD, and the kernel fragments at the
-    /// source when a datagram exceeds the link MTU. The IPPROTO_IP option
-    /// is also what governs IPv4-mapped traffic on the IPv6 socket, and
-    /// `IPV6_DONTFRAG` (set by quinn-udp alongside the v6 PROBE) is cleared
-    /// for the same reason. Failures of the MTU_DISCOVER resets are fatal
-    /// (better to fail startup than silently run with DF blackholing);
-    /// clearing DONTFRAG is best-effort because a kernel without that
-    /// option cannot have it set either.
-    fn disable_pmtudisc_probe(&self) -> io::Result<()> {
-        let fd = self.io.as_fd().as_raw_fd();
-        set_sockopt_i32(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_MTU_DISCOVER,
-            libc::IP_PMTUDISC_DONT,
-        )?;
-        if self.io.local_addr()?.is_ipv6() {
-            set_sockopt_i32(
-                fd,
-                libc::IPPROTO_IPV6,
-                libc::IPV6_MTU_DISCOVER,
-                libc::IP_PMTUDISC_DONT,
-            )?;
-            if let Err(error) =
-                set_sockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, 0)
-            {
-                eprintln!("[awg-rust] unable to clear IPV6_DONTFRAG: {error}");
-            }
-        }
-        Ok(())
-    }
-
-    /// Turn `UDP_GRO` back off. quinn-udp enables generic receive offload
-    /// when the kernel offers it, letting the kernel coalesce datagrams and
-    /// report their boundaries only via the `UDP_GRO` control message
-    /// (`RecvMeta::stride`). That is a throughput optimisation this engine
-    /// does not need — the receive loop issues one `recvmmsg` per iteration
-    /// anyway — and some vendor kernels have shipped GRO implementations
-    /// whose stride reporting does not match the packed buffer, which
-    /// would silently corrupt the datagram split and drop handshake
-    /// responses. Plain one-datagram receives keep behaviour identical to
-    /// the pre-quinn path. Best-effort: kernels without `UDP_GRO` never
-    /// enabled it in the first place.
-    fn disable_udp_gro(&self) {
-        let fd = self.io.as_fd().as_raw_fd();
-        if let Err(error) = set_sockopt_i32(fd, libc::SOL_UDP, libc::UDP_GRO, 0) {
-            eprintln!("[awg-rust] unable to disable UDP_GRO: {error}");
-        }
-    }
-
-    fn sock_ref(&self) -> UdpSockRef<'_> {
-        UdpSockRef::from(&*self.io)
-    }
-
-    /// Receive-buffer size for this socket. With `UDP_GRO` the kernel may
-    /// coalesce up to `gro_segments()` datagrams into one buffer, so the
-    /// buffer has to hold that many maximum-size datagrams; without GRO
-    /// this is a single maximum-size datagram.
-    fn recv_buffer_size(&self) -> usize {
-        self.state.gro_segments().max(1).saturating_mul(MAX_PACKET_SIZE)
-    }
-}
-
-fn set_sockopt_i32(fd: RawFd, level: libc::c_int, name: libc::c_int, value: libc::c_int) -> io::Result<()> {
-    // SAFETY: `fd` is a live socket owned by the caller, and `value` (a
-    // stack copy that outlives the call) is a valid `int` for the option.
-    let result = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            name,
-            (&raw const value).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if result != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: OwnedFd holds the detached Android TUN descriptor. It remains
+    // the sole owner and is moved into AsyncFd, so the registered descriptor
+    // stays valid and unchanged until Tokio deregisters it.
+    unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
 }
 
 #[derive(Clone)]
 struct SocketSet {
-    v4: Arc<QuinnSocket>,
-    v6: Option<Arc<QuinnSocket>>,
+    v4: Arc<UdpSocket>,
+    v6: Option<Arc<UdpSocket>>,
     amnezia: Amnezia3Config,
     pacer: Arc<UdpPacer>,
 }
 
 impl SocketSet {
-    fn for_address(&self, address: SocketAddr) -> Option<Arc<QuinnSocket>> {
+    fn for_address(&self, address: SocketAddr) -> Option<Arc<UdpSocket>> {
         if address.is_ipv4() {
             Some(Arc::clone(&self.v4))
         } else {
             self.v6.as_ref().map(Arc::clone)
         }
     }
-}
-
-/// Producer-side handle to the UDP multiplexer: everything that used to
-/// call `send_to` directly (TUN pump, receive tasks, timers) now submits
-/// framed packets here. Pacing and control classification still happen at
-/// submit time (per-endpoint BBR-like pacing, handshake/cookie bypass),
-/// then the single `udp_mux_sender` task owns the sockets and schedules
-/// the streams onto them.
-#[derive(Clone)]
-struct Outbound {
-    mux: mpsc::Sender<NetworkPacket>,
-    pacer: Arc<UdpPacer>,
-    amnezia: Amnezia3Config,
-}
-
-impl Outbound {
-    fn new(sockets: &SocketSet, mux: mpsc::Sender<NetworkPacket>) -> Self {
-        Self {
-            mux,
-            pacer: Arc::clone(&sockets.pacer),
-            amnezia: sockets.amnezia.clone(),
-        }
-    }
-}
-
-/// HTTP/3/QUIC-style stream multiplexing, internal to this engine.
-///
-/// All peer traffic shares one UDP endpoint (one `SocketSet`), but frames
-/// are organised into independent logical streams — one per peer, plus a
-/// reserved control stream — each with its own FIFO queue. A single sender
-/// task drains the queues onto the socket(s) in round-robin order, so a
-/// burst from one peer (or a stalled `WouldBlock` send) cannot head-of-line
-/// block another peer's traffic, and per-stream ordering is preserved.
-/// Handshake/cookie control frames go first, mirroring how QUIC sends
-/// ACK/crypto/control data ahead of bulk stream data.
-///
-/// This is deliberately *not* QUIC/HTTP/3 on the wire: the remote end is an
-/// AmneziaWG server speaking the WireGuard protocol, so datagram bytes and
-/// the peer demultiplexing (receiver index) are unchanged. The bounded
-/// channel feeding this scheduler is the connection-level flow-control
-/// window; per-stream pacing is layered on top by `UdpPacer` at submit.
-#[derive(Default)]
-struct StreamQueues {
-    control: VecDeque<NetworkPacket>,
-    streams: HashMap<u32, VecDeque<NetworkPacket>>,
-    // Stream IDs with non-empty queues, in rotation order.
-    round_robin: VecDeque<u32>,
-    queued: usize,
-}
-
-impl StreamQueues {
-    fn push(&mut self, packet: NetworkPacket) {
-        self.queued += 1;
-        if packet.control {
-            self.control.push_back(packet);
-            return;
-        }
-        let queue = self.streams.entry(packet.stream_id).or_default();
-        if queue.is_empty() {
-            self.round_robin.push_back(packet.stream_id);
-        }
-        queue.push_back(packet);
-    }
-
-    fn pop_next(&mut self) -> Option<NetworkPacket> {
-        if let Some(packet) = self.control.pop_front() {
-            self.queued -= 1;
-            return Some(packet);
-        }
-        while let Some(stream_id) = self.round_robin.pop_front() {
-            let (packet, has_more) = {
-                let Some(queue) = self.streams.get_mut(&stream_id) else {
-                    continue;
-                };
-                let Some(packet) = queue.pop_front() else {
-                    continue;
-                };
-                (packet, !queue.is_empty())
-            };
-            self.queued -= 1;
-            if has_more {
-                self.round_robin.push_back(stream_id);
-            } else {
-                self.streams.remove(&stream_id);
-            }
-            return Some(packet);
-        }
-        None
-    }
-
-    fn is_empty(&self) -> bool {
-        self.queued == 0
-    }
-}
-
-fn is_control_packet(bytes: &[u8], config: &Amnezia3Config) -> bool {
-    // Handshake and cookie control traffic must not sit behind a large
-    // backlog of paced data packets. Classification is local only; the
-    // bytes sent on the wire are unchanged.
-    PacketClassifier::from_config(config).classify(bytes).is_some_and(|classified| {
-        matches!(
-            classified.msg_size,
-            Some(HANDSHAKE_INIT_SIZE) | Some(HANDSHAKE_RESPONSE_SIZE) | Some(COOKIE_REPLY_SIZE)
-        )
-    })
-}
-
-async fn submit_network_packets(outbound: &Outbound, packets: Vec<NetworkPacket>) {
-    for mut packet in packets {
-        packet.control = is_control_packet(&packet.bytes, &outbound.amnezia);
-        if !packet.control {
-            outbound.pacer.wait(packet.endpoint, packet.bytes.len()).await;
-        }
-        let endpoint = packet.endpoint;
-        if outbound.mux.send(packet).await.is_err() {
-            // The mux sender is gone (engine shutting down or its task
-            // failed); run_engine's JoinSet handling tears the rest down.
-            eprintln!("[awg-rust] UDP multiplexer closed; dropping queued datagram for {endpoint}");
-            outbound.pacer.on_send_error(endpoint);
-            return;
-        }
-    }
-}
-
-/// Split one quinn-udp receive buffer into individual datagrams.
-///
-/// Without GRO, `stride == len` and this yields the whole buffer. With GRO,
-/// datagrams are packed at `stride` increments and the last one may be
-/// shorter than `stride` (see [`RecvMeta::stride`]). A zero `stride` (empty
-/// datagram) yields nothing, matching the old "ignore empty datagrams"
-/// behaviour in `decapsulate_packet`.
-fn split_datagrams<'a>(buffer: &'a [u8], len: usize, stride: usize) -> Vec<&'a [u8]> {
-    let len = len.min(buffer.len());
-    if len == 0 {
-        return Vec::new();
-    }
-    if stride == 0 || stride >= len {
-        return vec![&buffer[..len]];
-    }
-    buffer[..len].chunks(stride).collect()
 }
 
 async fn run_engine(
@@ -744,10 +450,6 @@ async fn run_engine(
     mut stop: watch::Receiver<bool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
-    // Registering the TUN and configuring the quinn-udp sockets happens
-    // here, inside the Tokio runtime spawned by `start`: Tokio's reactor
-    // registration is runtime-bound, and the startup oneshot below reports
-    // any failure back to that caller.
     let tun = match register_tun(tun_fd) {
         Ok(tun) => Arc::new(tun),
         Err(error) => {
@@ -758,10 +460,7 @@ async fn run_engine(
         }
     };
 
-    let udp4 = match UdpSocket::from_std(udp4_std)
-        .map(Arc::new)
-        .and_then(QuinnSocket::new)
-    {
+    let udp4 = match UdpSocket::from_std(udp4_std) {
         Ok(socket) => Arc::new(socket),
         Err(error) => {
             let message = format!("failed to register IPv4 UDP socket: {error}");
@@ -770,36 +469,14 @@ async fn run_engine(
             return;
         }
     };
-
-    // IPv6 stays best-effort, as it was when the std sockets were bound:
-    // devices without IPv6 (or kernels refusing a quinn-udp sockopt) can
-    // still run IPv4-only peers. It is fatal only when a configured peer
-    // actually needs an IPv6 endpoint, which would otherwise blackhole.
-    let peer_needs_ipv6 = state
-        .lock()
-        .peers
-        .iter()
-        .any(|peer| peer.endpoint.is_some_and(|endpoint| endpoint.is_ipv6()));
-    let udp6 = match udp6_std {
-        Some(udp6_std) => {
-            match UdpSocket::from_std(udp6_std)
-                .map(Arc::new)
-                .and_then(QuinnSocket::new)
-            {
-                Ok(socket) => Some(Arc::new(socket)),
-                Err(error) => {
-                    let message = format!("failed to register IPv6 UDP socket: {error}");
-                    if peer_needs_ipv6 {
-                        eprintln!("[awg-rust] {message}");
-                        let _ = startup.send(Err(message));
-                        return;
-                    }
-                    eprintln!("[awg-rust] {message}; continuing without IPv6");
-                    None
-                }
-            }
+    let udp6 = match udp6_std.map(UdpSocket::from_std).transpose() {
+        Ok(socket) => socket.map(Arc::new),
+        Err(error) => {
+            let message = format!("failed to register IPv6 UDP socket: {error}");
+            eprintln!("[awg-rust] {message}");
+            let _ = startup.send(Err(message));
+            return;
         }
-        None => None,
     };
 
     let amnezia = state.lock().amnezia.clone();
@@ -812,49 +489,40 @@ async fn run_engine(
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
-    // All outbound datagrams are multiplexed onto the peer sockets by one
-    // sender task (see StreamQueues); producers only submit framed packets.
-    // The channel is created before the initial submit below, so its
-    // bounded capacity buffers those frames until the task is spawned.
-    let (mux_tx, mux_rx) = mpsc::channel(MUX_CHANNEL_CAPACITY);
-    let outbound = Outbound::new(&sockets, mux_tx);
-
     let initial_packets = drain_initial_packets(&state);
-    submit_network_packets(&outbound, initial_packets).await;
+    send_network_packets(&sockets, initial_packets).await;
 
     let mut tasks = JoinSet::new();
-    tasks.spawn(udp_mux_sender(sockets.clone(), mux_rx));
     tasks.spawn(tun_to_network(
         Arc::clone(&tun),
         Arc::clone(&state),
-        outbound.clone(),
+        sockets.clone(),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     tasks.spawn(network_to_tun(
         Arc::clone(&sockets.v4),
-        outbound.clone(),
+        sockets.clone(),
         Arc::clone(&tun),
         Arc::clone(&state),
         Arc::clone(&tun_write_lock),
-        // Sized for quinn-udp GRO: one buffer may carry several datagrams.
-        BytesMut::with_capacity(sockets.v4.recv_buffer_size()),
+        BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     if let Some(udp6) = sockets.v6.as_ref() {
         tasks.spawn(network_to_tun(
             Arc::clone(udp6),
-            outbound.clone(),
+            sockets.clone(),
             Arc::clone(&tun),
             Arc::clone(&state),
             Arc::clone(&tun_write_lock),
-            BytesMut::with_capacity(udp6.recv_buffer_size()),
+            BytesMut::with_capacity(MAX_PACKET_SIZE),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
         ));
     }
     tasks.spawn(tunnel_timers(
         Arc::clone(&state),
-        outbound,
+        sockets.clone(),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
 
@@ -885,137 +553,43 @@ async fn run_engine(
 async fn tun_to_network(
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
-    outbound: Outbound,
+    sockets: SocketSet,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
     input.resize(MAX_PACKET_SIZE, 0);
     output.resize(MAX_PACKET_SIZE, 0);
 
-    let mut logged_first_packet = false;
     loop {
         let read = read_tun_packet(&tun, &mut input[..]).await?;
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
-        if !logged_first_packet {
-            logged_first_packet = true;
-            eprintln!("[awg-rust] first TUN packet read ({read} bytes)");
-        }
 
         let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-        submit_network_packets(&outbound, packets).await;
+        send_network_packets(&sockets, packets).await;
     }
-}
-
-/// Decapsulate every datagram received in one buffer (a single datagram
-/// from a plain receive, or GRO segments from a quinn-udp receive).
-/// Synchronous on purpose: the EngineState lock and the crypto happen
-/// here, and the owned actions let callers drop the input borrow before
-/// awaiting the submit/TUN-write steps.
-fn collect_packet_actions(
-    state: &Arc<Mutex<EngineState>>,
-    source: SocketAddr,
-    datagrams: &[&[u8]],
-    output: &mut [u8],
-) -> (Vec<NetworkPacket>, Vec<Bytes>) {
-    let mut network = Vec::new();
-    let mut tunnel = Vec::new();
-    for datagram in datagrams {
-        let actions = decapsulate_packet(state, source, datagram, output);
-        network.extend(actions.network);
-        tunnel.extend(actions.tunnel);
-    }
-    (network, tunnel)
 }
 
 async fn network_to_tun(
-    socket: Arc<QuinnSocket>,
-    outbound: Outbound,
+    socket: Arc<UdpSocket>,
+    sockets: SocketSet,
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
     tun_write_lock: Arc<AsyncMutex<()>>,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
-    // `input` was allocated with this socket's GRO-sized capacity by the
-    // caller; keep that length instead of shrinking it to one datagram.
-    // (GRO is disabled on QuinnSocket, so the extra capacity is inert.)
-    input.resize(input.capacity(), 0);
+    input.resize(MAX_PACKET_SIZE, 0);
     output.resize(MAX_PACKET_SIZE, 0);
 
-    // quinn-udp performs the receive syscall (`recvmmsg` where available)
-    // on the nonblocking fd; the Tokio socket is only the readiness owner.
-    // A `WouldBlock` means "wait for readable", never spin.
-    //
-    // Any other error used to kill this task — and with it the whole
-    // engine, leaving the UI polling handshake stats of a dead tunnel
-    // forever ("Connecting..." with no way out). Some kernels/seccomp
-    // profiles make `recvmmsg` itself fail (ENOSYS/EINVAL class), so the
-    // first hard error now degrades this task permanently to a plain
-    // Tokio `recv_from` instead of dying. Losing individual datagrams to
-    // transient errors is fine (WireGuard retransmits its handshake);
-    // losing the receive task is not.
-    let mut use_plain_recv = false;
-    let mut logged_first_datagram = false;
-    let mut plain_recv_errors: u64 = 0;
-
     loop {
-        let received = if use_plain_recv {
-            match socket.io.recv_from(&mut input[..]).await {
-                Ok((len, addr)) => Some((addr, len, len)),
-                Err(error) => {
-                    plain_recv_errors += 1;
-                    if plain_recv_errors == 1 || plain_recv_errors % 1000 == 0 {
-                        eprintln!(
-                            "[awg-rust] UDP receive (plain) failed ({plain_recv_errors} so far): {error}"
-                        );
-                    }
-                    time::sleep(Duration::from_millis(10)).await;
-                    None
-                }
-            }
-        } else {
-            let (result, meta) = {
-                let mut bufs = [IoSliceMut::new(&mut input[..])];
-                let mut meta = [RecvMeta::default()];
-                let result = socket.state.recv(socket.sock_ref(), &mut bufs, &mut meta);
-                (result, meta[0])
-            };
-            match result {
-                Ok(_) => Some((meta.addr, meta.len, meta.stride)),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    // Even a readiness error must not kill the task.
-                    let _ = socket.io.readable().await;
-                    None
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
-                Err(error) => {
-                    eprintln!(
-                        "[awg-rust] quinn-udp receive failed: {error}; falling back to plain recv_from"
-                    );
-                    use_plain_recv = true;
-                    None
-                }
-            }
-        };
+        let (read, source) = socket.recv_from(&mut input[..]).await?;
+        let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
 
-        let Some((source, len, stride)) = received else {
-            continue;
-        };
-        if !logged_first_datagram {
-            logged_first_datagram = true;
-            eprintln!("[awg-rust] first UDP datagram received from {source} ({len} bytes)");
-        }
+        send_network_packets(&sockets, actions.network).await;
 
-        // Gather the actions first so no borrow of `input` lives across an
-        // await. Without GRO, `stride == len` and this is one datagram.
-        let datagrams = split_datagrams(&input[..], len, stride);
-        let (network, tunnel) =
-            collect_packet_actions(&state, source, &datagrams, &mut output[..]);
-
-        submit_network_packets(&outbound, network).await;
-        for packet in tunnel {
+        for packet in actions.tunnel {
             write_tun_packet(&tun, &tun_write_lock, &packet).await?;
         }
     }
@@ -1023,7 +597,7 @@ async fn network_to_tun(
 
 async fn tunnel_timers(
     state: Arc<Mutex<EngineState>>,
-    outbound: Outbound,
+    sockets: SocketSet,
     mut output: BytesMut,
 ) -> io::Result<()> {
     output.resize(MAX_PACKET_SIZE, 0);
@@ -1032,9 +606,9 @@ async fn tunnel_timers(
 
     loop {
         interval.tick().await;
-        outbound.pacer.tick(Instant::now());
-        let packets = update_timers(&state, &outbound.pacer, &mut output[..]);
-        submit_network_packets(&outbound, packets).await;
+        sockets.pacer.tick(Instant::now());
+        let packets = update_timers(&state, &sockets, &mut output[..]);
+        send_network_packets(&sockets, packets).await;
     }
 }
 
@@ -1068,10 +642,6 @@ async fn write_tun_packet(
     write_lock: &AsyncMutex<()>,
     packet: &[u8],
 ) -> io::Result<()> {
-    // Serialise writers: the IPv4 and IPv6 receive tasks share one device,
-    // and Tokio readiness only wakes the most recent waiter per direction,
-    // so concurrent writes could lose wakeups. One writer at a time keeps
-    // writes straightforwardly correct.
     let _write_guard = write_lock.lock().await;
     loop {
         let mut readiness = tun.writable().await?;
@@ -1102,6 +672,7 @@ async fn write_tun_packet(
         }
     }
 }
+
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
     let Some(destination) = Tunn::dst_address(packet) else {
         return Vec::new();
@@ -1118,7 +689,7 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
             let packet = Bytes::copy_from_slice(packet);
             let mut queued = drain_peer_queue(&mut peer.tunnel);
             queued.push(packet);
-            network_packets(endpoint, peer_index as u32, queued)
+            network_packets(endpoint, queued)
         }
         _ => Vec::new(),
     }
@@ -1176,7 +747,6 @@ fn decapsulate_packet(
             }
             actions.network = network_packets(
                 Some(source),
-                CONTROL_STREAM_ID,
                 vec![Bytes::copy_from_slice(&output[..end])],
             );
             return actions;
@@ -1251,7 +821,7 @@ fn decapsulate_packet(
         peer.tunnel.reset_udp_window();
         peer.endpoint = Some(source);
     }
-    actions.network = network_packets(Some(source), peer_index as u32, network_from_result);
+    actions.network = network_packets(Some(source), network_from_result);
     actions.tunnel = tunnel_packets;
     actions
 }
@@ -1323,7 +893,7 @@ fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> 
 
 fn update_timers(
     state: &Arc<Mutex<EngineState>>,
-    pacer: &UdpPacer,
+    sockets: &SocketSet,
     output: &mut [u8],
 ) -> Vec<NetworkPacket> {
     let mut state = state.lock();
@@ -1331,20 +901,22 @@ fn update_timers(
     let mut packets = Vec::new();
     let now = Instant::now();
 
-    for (peer_index, peer) in state.peers.iter_mut().enumerate() {
+    for peer in &mut state.peers {
         let endpoint = peer.endpoint;
         // awgtun exposes handshake RTT, downstream loss, and received-byte
         // counters. They provide feedback without inventing UDP ACKs or
         // changing the AmneziaWG wire format.
         let (_, _, rx_bytes, loss, rtt) = peer.tunnel.stats();
         if let Some(endpoint) = endpoint {
-            pacer.observe_peer(endpoint, rx_bytes, loss, rtt, now);
+            sockets
+                .pacer
+                .observe_peer(endpoint, rx_bytes, loss, rtt, now);
         }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
             let packet = Bytes::copy_from_slice(packet);
             let mut queued = drain_peer_queue(&mut peer.tunnel);
             queued.push(packet);
-            packets.extend(network_packets(endpoint, peer_index as u32, queued));
+            packets.extend(network_packets(endpoint, queued));
         }
     }
 
@@ -1354,12 +926,8 @@ fn update_timers(
 fn drain_initial_packets(state: &Arc<Mutex<EngineState>>) -> Vec<NetworkPacket> {
     let mut state = state.lock();
     let mut packets = Vec::new();
-    for (peer_index, peer) in state.peers.iter_mut().enumerate() {
-        packets.extend(network_packets(
-            peer.endpoint,
-            peer_index as u32,
-            drain_peer_queue(&mut peer.tunnel),
-        ));
+    for peer in &mut state.peers {
+        packets.extend(network_packets(peer.endpoint, drain_peer_queue(&mut peer.tunnel)));
     }
     packets
 }
@@ -1372,110 +940,48 @@ fn drain_peer_queue(tunnel: &mut Tunn) -> Vec<Bytes> {
     packets
 }
 
-fn network_packets(
-    endpoint: Option<SocketAddr>,
-    stream_id: u32,
-    packets: Vec<Bytes>,
-) -> Vec<NetworkPacket> {
+fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<NetworkPacket> {
     let Some(endpoint) = endpoint else {
         return Vec::new();
     };
     packets
         .into_iter()
-        .map(|bytes| NetworkPacket {
-            bytes,
-            endpoint,
-            stream_id,
-            control: false,
-        })
+        .map(|bytes| NetworkPacket { bytes, endpoint })
         .collect()
 }
 
-/// The single sender task behind `Outbound`: owns the peer sockets for
-/// sending, demultiplexes submitted frames by stream, and schedules them
-/// round-robin (control frames first). Keeping every `try_send` in this one
-/// task means producers never contend on a socket, and a `WouldBlock` wait
-/// here stalls only the send side — receive tasks keep decapsulating, with
-/// the bounded channel (not memory) absorbing the difference.
-async fn udp_mux_sender(sockets: SocketSet, mut rx: mpsc::Receiver<NetworkPacket>) -> io::Result<()> {
-    let mut queues = StreamQueues::default();
-    let mut closed = false;
-    let mut logged_first_send = false;
-
-    loop {
-        if !closed {
-            // Top the queues up without blocking, in bounded bursts so a
-            // flood of submissions cannot starve actual sends.
-            for _ in 0..64 {
-                match rx.try_recv() {
-                    Ok(packet) => queues.push(packet),
-                    Err(mpsc::error::TryRecvError::Empty) => break,
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        closed = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if queues.is_empty() {
-            if closed {
-                return Ok(());
-            }
-            match rx.recv().await {
-                Some(packet) => queues.push(packet),
-                None => closed = true,
-            }
+async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
+    for packet in packets {
+        let Some(socket) = sockets.for_address(packet.endpoint) else {
             continue;
+        };
+
+        // Handshake and cookie control traffic must not sit behind a large
+        // backlog of paced data packets. Classification is local only; the
+        // bytes sent on the wire are unchanged.
+        let is_control = PacketClassifier::from_config(&sockets.amnezia)
+            .classify(&packet.bytes)
+            .is_some_and(|classified| {
+                matches!(
+                    classified.msg_size,
+                    Some(HANDSHAKE_INIT_SIZE)
+                        | Some(HANDSHAKE_RESPONSE_SIZE)
+                        | Some(COOKIE_REPLY_SIZE)
+                )
+            });
+        if !is_control {
+            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
         }
 
-        let packet = queues.pop_next().expect("queues reported non-empty");
-        send_one_packet(&sockets, &packet).await;
-        if !logged_first_send {
-            logged_first_send = true;
-            eprintln!(
-                "[awg-rust] first UDP datagram handed to socket for {} ({} bytes)",
-                packet.endpoint,
-                packet.bytes.len()
-            );
-        }
-    }
-}
-
-async fn send_one_packet(sockets: &SocketSet, packet: &NetworkPacket) {
-    let Some(socket) = sockets.for_address(packet.endpoint) else {
-        return;
-    };
-
-    // One datagram per `try_send`: no GSO segmentation of AWG packets, and
-    // no ECN/source-address rewriting, so the bytes and addressing on the
-    // wire are exactly what the previous `send_to` path sent. `try_send`
-    // (not the error-swallowing `send`) keeps failures visible to the
-    // pacer, as before. The PMTUDISC_PROBE setting quinn-udp installed has
-    // already been reset to PMTUDISC_DONT, so oversized datagrams fragment
-    // at the source instead of being DF-blackholed.
-    let transmit = Transmit {
-        destination: packet.endpoint,
-        ecn: None,
-        contents: &packet.bytes,
-        segment_size: None,
-        src_ip: None,
-    };
-    loop {
-        match socket.state.try_send(socket.sock_ref(), &transmit) {
-            Ok(()) => break,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if let Err(error) = socket.io.writable().await {
-                    eprintln!("[awg-rust] UDP send failed: {error}");
-                    sockets.pacer.on_send_error(packet.endpoint);
-                    break;
-                }
+        match socket.send_to(&packet.bytes, packet.endpoint).await {
+            Ok(written) if written == packet.bytes.len() => {}
+            Ok(_) => {
+                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
+                sockets.pacer.on_send_error(packet.endpoint);
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => {
                 eprintln!("[awg-rust] UDP send failed: {error}");
                 sockets.pacer.on_send_error(packet.endpoint);
-                break;
             }
         }
     }
@@ -1526,12 +1032,16 @@ pub(crate) fn stats_as_uapi(handle: i32) -> Option<String> {
     find(handle).map(|engine| engine.stats_as_uapi())
 }
 
-pub(crate) fn session_snapshot(handle: i32) -> Option<SessionMetadata> {
-    find(handle).and_then(|engine| engine.session_snapshot())
+pub(crate) fn session_id(handle: i32) -> Option<String> {
+    find(handle).and_then(|engine| engine.session_id())
 }
 
-pub(crate) fn session_stream_snapshot(handle: i32) -> Option<(SessionMetadata, u64)> {
-    find(handle).and_then(|engine| engine.session_stream_snapshot())
+pub(crate) fn session_metadata(handle: i32) -> Option<Vec<u8>> {
+    find(handle).and_then(|engine| engine.session_metadata())
+}
+
+pub(crate) fn session_frame(handle: i32) -> Option<Vec<u8>> {
+    find(handle).and_then(|engine| engine.session_frame())
 }
 
 fn find(handle: i32) -> Option<Arc<EngineRecord>> {
@@ -1756,175 +1266,6 @@ mod tests {
     fn hexadecimal_key_encoding_is_exactly_64_lowercase_characters() {
         let key = [0xab; 32];
         assert_eq!(encode_hex(&key), "ab".repeat(32));
-    }
-
-    #[test]
-    fn gro_receive_buffer_splits_into_individual_datagrams() {
-        // No GRO: stride covers the whole buffer, one datagram.
-        let buffer = b"hello awg";
-        assert_eq!(split_datagrams(buffer, 9, 9), vec![&b"hello awg"[..]]);
-
-        // GRO: three datagrams packed at a fixed stride, last one shorter.
-        let packed = b"AAAABBBBCC";
-        assert_eq!(
-            split_datagrams(packed, 10, 4),
-            vec![&b"AAAA"[..], &b"BBBB"[..], &b"CC"[..]],
-        );
-
-        // Zero stride with a zero length is an empty datagram: nothing to
-        // decapsulate (the caller then simply waits for the next packet).
-        assert!(split_datagrams(buffer, 0, 0).is_empty());
-        // A bogus zero stride with bytes present must not lose the bytes.
-        assert_eq!(split_datagrams(buffer, 9, 0), vec![&b"hello awg"[..]]);
-        // Lengths are clamped to the buffer the caller actually owns.
-        assert_eq!(split_datagrams(buffer, 4096, 4096), vec![&b"hello awg"[..]]);
-    }
-
-    #[test]
-    fn stream_queues_schedule_control_first_then_round_robin_per_stream() {
-        fn frame(stream_id: u32, control: bool, byte: u8) -> NetworkPacket {
-            NetworkPacket {
-                bytes: Bytes::copy_from_slice(&[byte]),
-                endpoint: "192.0.2.1:51820".parse().unwrap(),
-                stream_id,
-                control,
-            }
-        }
-
-        let mut queues = StreamQueues::default();
-        queues.push(frame(0, false, 1));
-        queues.push(frame(0, false, 2));
-        queues.push(frame(1, false, 3));
-        queues.push(frame(CONTROL_STREAM_ID, true, 9));
-        queues.push(frame(1, false, 4));
-
-        let mut order = Vec::new();
-        while let Some(packet) = queues.pop_next() {
-            order.push(packet.bytes[0]);
-        }
-        // Control frame first, then streams alternate fairly (0, 1, 0, 1)
-        // while each stream keeps its own FIFO order.
-        assert_eq!(order, vec![9, 1, 3, 2, 4]);
-        assert!(queues.is_empty());
-        assert!(queues.pop_next().is_none());
-    }
-
-    #[test]
-    fn pmtudisc_probe_is_reset_to_dont_on_new_sockets() {
-        fn mtu_discover(socket: &QuinnSocket) -> io::Result<libc::c_int> {
-            let mut value: libc::c_int = -1;
-            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-            let result = unsafe {
-                libc::getsockopt(
-                    socket.io.as_fd().as_raw_fd(),
-                    libc::IPPROTO_IP,
-                    libc::IP_MTU_DISCOVER,
-                    (&raw mut value).cast::<libc::c_void>(),
-                    &mut len,
-                )
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(value)
-        }
-
-        // A current_thread runtime is required to register the Tokio socket.
-        let runtime = RuntimeBuilder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let std_socket = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-            let socket = QuinnSocket::new(Arc::new(UdpSocket::from_std(std_socket).unwrap())).unwrap();
-            // quinn-udp installs IP_PMTUDISC_PROBE in UdpSocketState::new;
-            // QuinnSocket must have turned it back off (DF=0, kernel may
-            // fragment) before the socket is used for AmneziaWG traffic.
-            assert_eq!(mtu_discover(&socket).unwrap(), libc::IP_PMTUDISC_DONT);
-            assert_ne!(mtu_discover(&socket).unwrap(), libc::IP_PMTUDISC_PROBE);
-        });
-    }
-
-    #[test]
-    fn udp_gro_is_disabled_on_new_sockets() {
-        fn gro_enabled(socket: &QuinnSocket) -> io::Result<libc::c_int> {
-            let mut value: libc::c_int = -1;
-            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
-            let result = unsafe {
-                libc::getsockopt(
-                    socket.io.as_fd().as_raw_fd(),
-                    libc::SOL_UDP,
-                    libc::UDP_GRO,
-                    (&raw mut value).cast::<libc::c_void>(),
-                    &mut len,
-                )
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(value)
-        }
-
-        // A current_thread runtime is required to register the Tokio socket.
-        let runtime = RuntimeBuilder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let std_socket = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-            let socket = QuinnSocket::new(Arc::new(UdpSocket::from_std(std_socket).unwrap())).unwrap();
-            // quinn-udp enables UDP_GRO where the kernel offers it;
-            // QuinnSocket must turn it back off so receives are always
-            // single datagrams (no stride-based splitting to corrupt on
-            // kernels with imperfect GRO reporting).
-            assert_eq!(gro_enabled(&socket).unwrap(), 0);
-        });
-    }
-
-    #[tokio::test]
-    async fn quinn_udp_loopback_reports_the_datagram_source() {
-        let receiver_std = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        let receiver_addr = receiver_std.local_addr().unwrap();
-        let receiver =
-            QuinnSocket::new(Arc::new(UdpSocket::from_std(receiver_std).unwrap())).unwrap();
-
-        let sender_std = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
-        let sender = QuinnSocket::new(Arc::new(UdpSocket::from_std(sender_std).unwrap())).unwrap();
-        let sender_addr = sender.io.local_addr().unwrap();
-
-        sender
-            .state
-            .try_send(
-                sender.sock_ref(),
-                &Transmit {
-                    destination: receiver_addr,
-                    ecn: None,
-                    contents: b"hello awg",
-                    segment_size: None,
-                    src_ip: None,
-                },
-            )
-            .unwrap();
-
-        let mut buffer = vec![0u8; 2048];
-        let meta = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (result, meta) = {
-                    let mut bufs = [IoSliceMut::new(&mut buffer[..])];
-                    let mut meta = [RecvMeta::default()];
-                    let result = receiver.state.recv(receiver.sock_ref(), &mut bufs, &mut meta);
-                    (result, meta[0])
-                };
-                match result {
-                    Ok(_) => return meta,
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        receiver.io.readable().await.unwrap();
-                    }
-                    Err(error) => panic!("quinn-udp receive failed: {error}"),
-                }
-            }
-        })
-        .await
-        .expect("loopback datagram timed out");
-
-        assert_eq!(meta.addr, sender_addr);
-        assert_eq!(&buffer[..meta.len], b"hello awg");
-        // A single sent datagram must come back as a single segment, GRO or not.
-        assert_eq!(split_datagrams(&buffer, meta.len, meta.stride).len(), 1);
     }
 
     #[test]
