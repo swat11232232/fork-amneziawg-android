@@ -2,54 +2,11 @@ syntax = "proto3";
 
 package awg.session.v1;
 
-// Session metadata service for the Rust tunnel engine.
-//
-// The service is served in-process: the JNI layer in `jni.rs` dispatches
-// Connect unary/streaming requests through connectrpc's tower service
-// directly, without opening any socket. Payloads are therefore plain
-// Connect-protocol bodies: bare protobuf for unary calls and 5-byte
-// envelope-framed protobuf for streaming calls. Session metadata is
-// auxiliary only and is never inserted into AmneziaWG tunnel packets.
-service SessionService {
-  // Return the metadata of the currently running tunnel session.
-  rpc GetSession(GetSessionRequest) returns (SessionMetadata);
-
-  // Validate and canonicalize caller-supplied session metadata. The
-  // request mirrors SessionMetadata's fields flatly so that JSON and
-  // protobuf clients do not need a nested message.
-  rpc PutSession(PutSessionRequest) returns (SessionMetadata);
-
-  // Stream the current session metadata as a single-item stream. This
-  // replaces the former hand-rolled AWGF framing: consumers receive the
-  // standard Connect streaming envelope instead of a custom header.
-  rpc StreamSession(StreamSessionRequest) returns (stream StreamSessionResponse);
-}
-
+// Service metadata for one userspace tunnel session. This message is transported
+// as an auxiliary metadata frame; it is never inserted into AmneziaWG packets.
 message SessionMetadata {
-  // RFC 4122 version-4 session UUID, 16 raw bytes.
-  bytes session_id = 1;
-  // Session creation time, milliseconds since the Unix epoch.
-  uint64 created_at_unix_ms = 2;
-  // Number of peers configured for the session.
-  uint32 peer_count = 3;
-}
-
-message GetSessionRequest {}
-
-message PutSessionRequest {
+  // Sixteen bytes of an RFC 4122 version-4 UUID, in network byte order.
   bytes session_id = 1;
   uint64 created_at_unix_ms = 2;
   uint32 peer_count = 3;
-}
-
-message StreamSessionRequest {}
-
-message StreamSessionResponse {
-  // Flattened SessionMetadata fields.
-  bytes session_id = 1;
-  uint64 created_at_unix_ms = 2;
-  uint32 peer_count = 3;
-  // Monotonic per-session sequence number, incremented for every
-  // streamed snapshot (previously carried in the AWGF frame header).
-  uint64 sequence = 4;
 }
