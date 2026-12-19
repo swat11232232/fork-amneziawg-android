@@ -302,15 +302,6 @@ impl EngineRecord {
             .unwrap_or(-1)
     }
 
-    fn session_id(&self) -> Option<String> {
-        let session = self.session.lock();
-        session
-            .as_ref()?
-            .uuid()
-            .ok()
-            .map(|id| id.to_string())
-    }
-
     fn session_snapshot(&self) -> Option<SessionMetadata> {
         self.session.lock().clone()
     }
@@ -1384,10 +1375,6 @@ pub(crate) fn socket_v6_fd(handle: i32) -> RawFd {
 
 pub(crate) fn stats_as_uapi(handle: i32) -> Option<String> {
     find(handle).map(|engine| engine.stats_as_uapi())
-}
-
-pub(crate) fn session_id(handle: i32) -> Option<String> {
-    find(handle).and_then(|engine| engine.session_id())
 }
 
 pub(crate) fn session_snapshot(handle: i32) -> Option<SessionMetadata> {

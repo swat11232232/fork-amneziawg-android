@@ -1,4 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
+// The generated service traits use RPITIT signatures; our `async fn`
+// impls are equivalent but trip this lint.
+#![allow(impl_trait_in_impl_method_signature)]
 
 mod config;
 mod congestion;

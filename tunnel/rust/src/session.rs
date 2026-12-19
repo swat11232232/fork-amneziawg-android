@@ -325,6 +325,9 @@ pub(crate) fn stream_session_bytes(
     current: SessionMetadata,
     sequence: u64,
 ) -> Result<Vec<u8>, CodecError> {
+    // Connect frames streaming requests too: server-streaming expects
+    // exactly one enveloped request message.
+    let request = envelope_frame(&StreamSessionRequest::default().encode_to_vec());
     dispatch(
         SessionServiceImpl {
             current: Some(current),
@@ -332,11 +335,21 @@ pub(crate) fn stream_session_bytes(
         },
         PATH_STREAM_SESSION,
         CONTENT_TYPE_CONNECT_PROTO,
-        StreamSessionRequest::default().encode_to_vec(),
+        request,
     )
 }
 
 const ENVELOPE_HEADER_LEN: usize = 5;
+
+/// Wrap a message in a single uncompressed Connect data envelope.
+fn envelope_frame(payload: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(payload.len()).expect("stream request exceeds u32::MAX");
+    let mut framed = Vec::with_capacity(ENVELOPE_HEADER_LEN + payload.len());
+    framed.push(0u8);
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(payload);
+    framed
+}
 const ENVELOPE_FLAG_END_STREAM: u8 = 0x02;
 
 /// Decode a Connect streaming body produced by `StreamSession`: extract
