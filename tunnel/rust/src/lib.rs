@@ -2,6 +2,7 @@
 
 mod config;
 mod congestion;
+mod early;
 mod engine;
 mod frame;
 mod jni;

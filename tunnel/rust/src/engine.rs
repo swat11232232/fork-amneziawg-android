@@ -1,5 +1,9 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
 use crate::congestion::UdpPacer;
+use crate::early::{
+    self, EARLY_BUDGET, EARLY_GATE_WINDOW, EARLY_MARK_TTL, EARLY_MAX_ATTEMPTS, EARLY_TS_FUTURE,
+    EARLY_TS_PAST,
+};
 use crate::frame::encode_frame;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
@@ -52,6 +56,9 @@ struct PeerRuntime {
     allowed_ips: Vec<IpPrefix>,
     amnezia: Amnezia3Config,
     tunnel: Tunn,
+    // Early-data packets still allowed on the current handshake flight;
+    // refilled to EARLY_BUDGET whenever a new initiation is sent.
+    early_budget: u32,
 }
 
 struct EngineState {
@@ -63,6 +70,22 @@ struct EngineState {
     local_public_key: PublicKey,
     amnezia: Amnezia3Config,
     rate_limiter: Arc<RateLimiter>,
+    // QUIC-style 0-RTT early data (see crate::early).
+    // Random per-run boot nonce: early-data nonces are unique for the
+    // lifetime of this engine instance without any cross-run state.
+    early_boot_nonce: [u8; 8],
+    // Monotonic seal counter; never resets within a run, so a
+    // (boot nonce, counter) pair cannot repeat.
+    early_counter: u32,
+    // Set when a MAC1-authenticated handshake-initiation arrives; early data
+    // is only accepted within EARLY_GATE_WINDOW of it (same-flight rule).
+    early_gate: Option<Instant>,
+    // Decryption attempts left in the current gate window (DoS budget).
+    early_attempts: u32,
+    // Content hashes of inner packets already delivered as early data, for
+    // EARLY_MARK_TTL: the post-handshake transport flush of the same queued
+    // original (and a replayed early datagram) matches and is dropped.
+    early_marks: HashMap<u64, Instant>,
 }
 
 struct NetworkPacket {
@@ -143,6 +166,7 @@ impl EngineRecord {
                 allowed_ips,
                 amnezia: peer_amnezia,
                 tunnel,
+                early_budget: EARLY_BUDGET,
             });
         }
 
@@ -174,6 +198,10 @@ impl EngineRecord {
             return Err("unable to open IPv6 UDP socket for a configured peer".to_owned());
         }
 
+        let mut early_boot_nonce = [0u8; 8];
+        getrandom::fill(&mut early_boot_nonce)
+            .map_err(|_| "unable to generate early-data boot nonce".to_owned())?;
+
         Ok(Self {
             state: Arc::new(Mutex::new(EngineState {
                 peers,
@@ -184,6 +212,11 @@ impl EngineRecord {
                 local_public_key,
                 amnezia: interface_amnezia,
                 rate_limiter,
+                early_boot_nonce,
+                early_counter: 0,
+                early_gate: None,
+                early_attempts: 0,
+                early_marks: HashMap::new(),
             })),
             tun_fd: Mutex::new(Some(tun_fd)),
             udp4: Mutex::new(Some(udp4)),
@@ -762,17 +795,49 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
     let Some(peer_index) = select_route(&state.routes, destination) else {
         return Vec::new();
     };
-    let peer = &mut state.peers[peer_index];
-    let endpoint = peer.endpoint;
-    match peer.tunnel.encapsulate(packet, output) {
-        TunnResult::WriteToNetwork(packet) => {
-            let packet = Bytes::copy_from_slice(packet);
-            let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            network_packets(endpoint, queued)
+    let endpoint = state.peers[peer_index].endpoint;
+    // `Some(queued)` when encapsulation produced (or queued) bytes to send;
+    // `None` on an error, where awgtun has already handled the packet.
+    let mut outgoing: Option<Vec<Bytes>> = None;
+    // True while there is no session yet: either a fresh initiation went out
+    // or one is already in flight with this packet queued behind it.
+    let mut no_session = false;
+    {
+        let peer = &mut state.peers[peer_index];
+        match peer.tunnel.encapsulate(packet, output) {
+            TunnResult::WriteToNetwork(datagram) => {
+                let initiation = is_handshake_datagram(&peer.amnezia, datagram);
+                let datagram = Bytes::copy_from_slice(datagram);
+                let mut queued = drain_peer_queue(&mut peer.tunnel);
+                queued.push(datagram);
+                if initiation {
+                    // A new initiation starts a fresh early-data flight.
+                    peer.early_budget = EARLY_BUDGET;
+                    no_session = true;
+                }
+                outgoing = Some(queued);
+            }
+            // Handshake in progress: the packet is queued inside Tunn and an
+            // initiation is already on the wire. Mirror QUIC's first flight
+            // by also sealing this packet as early data.
+            TunnResult::Done => {
+                no_session = true;
+                outgoing = Some(Vec::new());
+            }
+            _ => {}
         }
-        _ => Vec::new(),
     }
+    let Some(mut queued) = outgoing else {
+        return Vec::new();
+    };
+    if no_session && endpoint.is_some() && !packet.is_empty() {
+        if let Some(early) = seal_early(&mut state, peer_index, packet) {
+            // Flight order mirrors QUIC: the initiation datagram first, then
+            // the early data it carries.
+            queued.push(early);
+        }
+    }
+    network_packets(endpoint, queued)
 }
 
 fn decapsulate_packet(
@@ -786,6 +851,16 @@ fn decapsulate_packet(
     if packet.is_empty() {
         // awgtun treats an empty slice as a request to drain its outgoing queue,
         // not as an incoming UDP datagram. Ignore empty network datagrams here.
+        return actions;
+    }
+
+    // QUIC-style 0-RTT: try to open the datagram as early data before the
+    // AmneziaWG path runs. Only a datagram that authenticates under some
+    // peer's static shared secret, passes the initiation and timestamp gates,
+    // and is not a replay is delivered here; everything else falls through
+    // and is handled (usually dropped) exactly as before.
+    if let Some(inner) = try_open_early(&mut state, packet) {
+        actions.tunnel.push(Bytes::from(inner));
         return actions;
     }
 
@@ -805,7 +880,15 @@ fn decapsulate_packet(
         &state.amnezia.headers,
         state.amnezia.disable_cookies,
     ) {
-        Ok(parsed) => parsed,
+        Ok(parsed) => {
+            if matches!(&parsed, Packet::HandshakeInit(_)) {
+                // An authenticated initiation opens the 0-RTT gate: early
+                // data rides the same flight, like QUIC's first flight.
+                state.early_gate = Some(Instant::now());
+                state.early_attempts = EARLY_MAX_ATTEMPTS;
+            }
+            parsed
+        }
         Err(TunnResult::WriteToNetwork(cookie_reply)) => {
             // The device-level rate limiter runs before peer lookup. Format its
             // cookie reply here, matching awgtun's device path; it is not proof
@@ -901,6 +984,10 @@ fn decapsulate_packet(
         peer.tunnel.reset_udp_window();
         peer.endpoint = Some(source);
     }
+    // Drop the post-handshake transport copy of any packet already delivered
+    // as early data: awgtun flushes the queued original right after the
+    // handshake, and injecting it twice would duplicate the inner packet.
+    tunnel_packets.retain(|inner| !take_early_mark(&mut state.early_marks, inner));
     actions.network = network_packets(Some(source), network_from_result);
     actions.tunnel = tunnel_packets;
     actions
@@ -927,6 +1014,118 @@ fn normalize_incoming_packet(
     }
 
     Some((classified.msg_size.is_none(), message))
+}
+
+/// Seal `inner` as early data for the peer's next handshake flight.
+///
+/// Called only while no session exists; the datagram is appended after the
+/// initiation so the flight order mirrors QUIC (hello, then early data).
+fn seal_early(state: &mut EngineState, peer_index: usize, inner: &[u8]) -> Option<Bytes> {
+    if state.peers[peer_index].early_budget == 0 {
+        return None;
+    }
+    let peer_public = state.peers[peer_index].public_key;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_secs() as u32;
+    let counter = state.early_counter;
+    let shared = state
+        .local_private_key
+        .diffie_hellman(&PublicKey::from(peer_public));
+    let datagram = early::seal(
+        &shared.to_bytes(),
+        state.early_boot_nonce,
+        counter,
+        timestamp,
+        inner,
+    );
+    state.early_counter = counter.wrapping_add(1);
+    state.peers[peer_index].early_budget -= 1;
+    Some(Bytes::from(datagram))
+}
+
+/// Open `datagram` as 0-RTT early data (see [`crate::early`]).
+///
+/// Returns the inner packet only when the datagram is structurally ours, the
+/// timestamp and initiation gates pass, some peer's static shared secret
+/// authenticates it, the inner source is in that peer's allowed IPs, and the
+/// content has not already been delivered. `None` means "not early data (or
+/// rejected)"; the caller then falls through to the normal AmneziaWG path,
+/// which drops the datagram exactly like any other unknown traffic.
+fn try_open_early(state: &mut EngineState, datagram: &[u8]) -> Option<Vec<u8>> {
+    let timestamp = early::header_timestamp(datagram)?;
+    if state.early_gate?.elapsed() > EARLY_GATE_WINDOW || state.early_attempts == 0 {
+        return None;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let drift = now - i64::from(timestamp);
+    if drift < -EARLY_TS_FUTURE || drift > EARLY_TS_PAST {
+        return None;
+    }
+    state.early_attempts -= 1;
+
+    let mut opened = None;
+    for (index, peer) in state.peers.iter().enumerate() {
+        let shared = state
+            .local_private_key
+            .diffie_hellman(&PublicKey::from(peer.public_key));
+        if let Some(inner) = early::open(&shared.to_bytes(), datagram) {
+            opened = Some((index, inner));
+            break;
+        }
+    }
+    let (peer_index, inner) = opened?;
+    if !source_is_allowed(
+        &state.peers[peer_index].allowed_ips,
+        early::inner_source_address(&inner)?,
+    ) {
+        return None;
+    }
+
+    let delivered_at = Instant::now();
+    state
+        .early_marks
+        .retain(|_, marked_at| marked_at.elapsed() < EARLY_MARK_TTL);
+    let hash = early_content_hash(&state.early_marks, &inner);
+    if state.early_marks.contains_key(&hash) {
+        // Replayed early datagram, or content already delivered.
+        return None;
+    }
+    state.early_marks.insert(hash, delivered_at);
+    Some(inner)
+}
+
+/// True when `inner` was already delivered as early data: the matching
+/// transport copy (awgtun's post-handshake flush of the queued original, or a
+/// replay within the mark lifetime) must not be injected a second time.
+fn take_early_mark(marks: &mut HashMap<u64, Instant>, inner: &[u8]) -> bool {
+    let hash = early_content_hash(marks, inner);
+    marks.remove(&hash).is_some()
+}
+
+fn early_content_hash(marks: &HashMap<u64, Instant>, inner: &[u8]) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    let mut hasher = marks.hasher().build_hasher();
+    inner.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// True when `datagram` classifies as one of the handshake message types.
+fn is_handshake_datagram(config: &Amnezia3Config, datagram: &[u8]) -> bool {
+    PacketClassifier::from_config(config)
+        .classify(datagram)
+        .is_some_and(|classified| {
+            matches!(
+                classified.msg_size,
+                Some(HANDSHAKE_INIT_SIZE)
+                    | Some(HANDSHAKE_RESPONSE_SIZE)
+                    | Some(COOKIE_REPLY_SIZE)
+            )
+        })
 }
 
 fn select_peer_index(
@@ -1055,17 +1254,9 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
 
         // Handshake and cookie control traffic must not sit behind a large
         // backlog of paced data packets. Classification is local only; the
-        // bytes sent on the wire are unchanged.
-        let is_control = PacketClassifier::from_config(&sockets.amnezia)
-            .classify(&packet.bytes)
-            .is_some_and(|classified| {
-                matches!(
-                    classified.msg_size,
-                    Some(HANDSHAKE_INIT_SIZE)
-                        | Some(HANDSHAKE_RESPONSE_SIZE)
-                        | Some(COOKIE_REPLY_SIZE)
-                )
-            });
+        // bytes sent on the wire are unchanged. Early-data datagrams are not
+        // handshake-classified here, so they ride the pacer with data.
+        let is_control = is_handshake_datagram(&sockets.amnezia, &packet.bytes);
         if !is_control {
             sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
         }
@@ -1337,6 +1528,7 @@ mod tests {
             allowed_ips: Vec::new(),
             amnezia: config.clone(),
             tunnel: client,
+            early_budget: EARLY_BUDGET,
         };
         let mut peer_index_by_key = HashMap::new();
         peer_index_by_key.insert(*peer_public.as_bytes(), 0);
@@ -1349,6 +1541,11 @@ mod tests {
             local_public_key: local_public,
             amnezia: config,
             rate_limiter: client_rate_limiter,
+            early_boot_nonce: [0u8; 8],
+            early_counter: 0,
+            early_gate: None,
+            early_attempts: 0,
+            early_marks: HashMap::new(),
         }));
 
         let attacker_source = "198.51.100.77:40000".parse().unwrap();
@@ -1455,5 +1652,245 @@ mod tests {
             io::Error::last_os_error()
         );
         assert_eq!(value, libc::IP_PMTUDISC_WANT);
+    }
+
+    fn unix_now() -> u32 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as u32
+    }
+
+    /// Minimal IPv4 packet with the given source address.
+    fn ipv4_inner(source: [u8; 4]) -> Vec<u8> {
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source);
+        packet
+    }
+
+    fn early_test_state(
+        local_private: StaticSecret,
+        peer_public: PublicKey,
+        allowed_ips: Vec<IpPrefix>,
+    ) -> Arc<Mutex<EngineState>> {
+        let config = Amnezia3Config::default();
+        let local_public = PublicKey::from(&local_private);
+        let rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
+        let tunnel = Tunn::new_with_amnezia3(
+            local_private.clone(),
+            peer_public.clone(),
+            None,
+            None,
+            0,
+            Some(Arc::clone(&rate_limiter)),
+            config.clone(),
+        )
+        .unwrap();
+        let peer_public_bytes = *peer_public.as_bytes();
+        let mut peer_index_by_key = HashMap::new();
+        peer_index_by_key.insert(peer_public_bytes, 0);
+        Arc::new(Mutex::new(EngineState {
+            peers: vec![PeerRuntime {
+                public_key: peer_public_bytes,
+                endpoint: Some("192.0.2.1:51820".parse().unwrap()),
+                allowed_ips,
+                amnezia: config.clone(),
+                tunnel,
+                early_budget: EARLY_BUDGET,
+            }],
+            routes: Vec::new(),
+            peer_index_by_key,
+            peer_index_by_tunnel_index: HashMap::new(),
+            local_private_key: local_private,
+            local_public_key: local_public,
+            amnezia: config,
+            rate_limiter,
+            early_boot_nonce: [7u8; 8],
+            early_counter: 0,
+            early_gate: None,
+            early_attempts: 0,
+            early_marks: HashMap::new(),
+        }))
+    }
+
+    #[test]
+    fn early_data_round_trips_between_static_key_pairs() {
+        let alice = StaticSecret::random();
+        let bob = StaticSecret::random();
+        let alice_public = PublicKey::from(&alice);
+        let bob_public = PublicKey::from(&bob);
+
+        let inner = ipv4_inner([10, 0, 0, 7]);
+        let datagram = early::seal(
+            &alice.diffie_hellman(&bob_public).to_bytes(),
+            [0x5a; 8],
+            3,
+            unix_now(),
+            &inner,
+        );
+
+        // The responder derives the same shared secret from its own key.
+        assert_eq!(
+            early::open(&bob.diffie_hellman(&alice_public).to_bytes(), &datagram),
+            Some(inner.clone())
+        );
+        // A third party's key opens nothing.
+        let eve = StaticSecret::random();
+        assert_eq!(
+            early::open(&eve.diffie_hellman(&bob_public).to_bytes(), &datagram),
+            None
+        );
+        // Tampering with the ciphertext fails authentication.
+        let mut tampered = datagram;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x40;
+        assert_eq!(
+            early::open(&bob.diffie_hellman(&alice_public).to_bytes(), &tampered),
+            None
+        );
+    }
+
+    #[test]
+    fn early_data_requires_a_recent_initiation_and_fresh_timestamp() {
+        let local = StaticSecret::random();
+        let peer_private = StaticSecret::random();
+        let peer_public = PublicKey::from(&peer_private);
+        let state = early_test_state(
+            local.clone(),
+            peer_public.clone(),
+            vec![IpPrefix::parse("10.0.0.0/8").unwrap()],
+        );
+        let seal_key = peer_private.diffie_hellman(&PublicKey::from(&local)).to_bytes();
+        let inner = ipv4_inner([10, 0, 0, 7]);
+        let datagram = early::seal(&seal_key, [1u8; 8], 0, unix_now(), &inner);
+
+        // Gate closed: no authenticated initiation has been seen yet.
+        assert!(try_open_early(&mut state.lock(), &datagram).is_none());
+
+        // A stale gate no longer admits early data.
+        {
+            let mut locked = state.lock();
+            locked.early_gate = Some(Instant::now() - EARLY_GATE_WINDOW - Duration::from_secs(1));
+            locked.early_attempts = EARLY_MAX_ATTEMPTS;
+        }
+        assert!(try_open_early(&mut state.lock(), &datagram).is_none());
+
+        // Fresh gate, but the timestamp is outside the accepted window.
+        {
+            let mut locked = state.lock();
+            locked.early_gate = Some(Instant::now());
+            locked.early_attempts = EARLY_MAX_ATTEMPTS;
+        }
+        let stale = early::seal(
+            &seal_key,
+            [1u8; 8],
+            1,
+            unix_now() - EARLY_TS_PAST as u32 - 10,
+            &inner,
+        );
+        assert!(try_open_early(&mut state.lock(), &stale).is_none());
+        let future = early::seal(
+            &seal_key,
+            [1u8; 8],
+            2,
+            unix_now() + EARLY_TS_FUTURE as u32 + 10,
+            &inner,
+        );
+        assert!(try_open_early(&mut state.lock(), &future).is_none());
+
+        // The attempt budget bounds decryption work per gate window.
+        state.lock().early_attempts = 0;
+        assert!(try_open_early(&mut state.lock(), &datagram).is_none());
+
+        // Fresh gate, timestamp, and budget: delivered exactly once.
+        state.lock().early_attempts = EARLY_MAX_ATTEMPTS;
+        assert_eq!(try_open_early(&mut state.lock(), &datagram), Some(inner.clone()));
+        // A replayed datagram is not delivered twice.
+        assert!(try_open_early(&mut state.lock(), &datagram).is_none());
+    }
+
+    #[test]
+    fn early_data_honors_allowed_ips_and_drops_duplicate_flushes() {
+        let local = StaticSecret::random();
+        let peer_private = StaticSecret::random();
+        let peer_public = PublicKey::from(&peer_private);
+        let state = early_test_state(
+            local.clone(),
+            peer_public,
+            vec![IpPrefix::parse("10.0.0.0/8").unwrap()],
+        );
+        let seal_key = peer_private
+            .diffie_hellman(&PublicKey::from(&local))
+            .to_bytes();
+        {
+            let mut locked = state.lock();
+            locked.early_gate = Some(Instant::now());
+            locked.early_attempts = EARLY_MAX_ATTEMPTS;
+        }
+
+        // Inner source outside the peer's allowed IPs: rejected.
+        let foreign = early::seal(
+            &seal_key,
+            [2u8; 8],
+            0,
+            unix_now(),
+            &ipv4_inner([192, 168, 1, 1]),
+        );
+        assert!(try_open_early(&mut state.lock(), &foreign).is_none());
+
+        // Inner source inside allowed IPs: delivered once. The transport copy
+        // of the same bytes (awgtun's post-handshake flush of the queued
+        // original) must then be dropped instead of injected twice.
+        let inner = ipv4_inner([10, 1, 2, 3]);
+        let datagram = early::seal(&seal_key, [2u8; 8], 1, unix_now(), &inner);
+        assert_eq!(
+            try_open_early(&mut state.lock(), &datagram),
+            Some(inner.clone())
+        );
+        assert!(take_early_mark(&mut state.lock().early_marks, &inner));
+        assert!(!take_early_mark(&mut state.lock().early_marks, &inner));
+    }
+
+    #[test]
+    fn early_data_budget_caps_the_initial_flight() {
+        let local = StaticSecret::random();
+        let peer_public = PublicKey::from(&StaticSecret::random());
+        let state = early_test_state(local, peer_public, Vec::new());
+        state.lock().routes.push(Route {
+            peer_index: 0,
+            prefix: IpPrefix::parse("10.0.0.0/8").unwrap(),
+        });
+
+        // IPv4 packet addressed into the peer's route.
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        packet[9] = 17;
+        packet[16..20].copy_from_slice(&[10, 1, 2, 3]);
+
+        let config = state.lock().amnezia.clone();
+        let mut output = vec![0u8; 1500];
+        let mut early_count = 0usize;
+        let mut initiation_count = 0usize;
+        for _ in 0..(EARLY_BUDGET + 4) {
+            for sent in encapsulate_packet(&state, &packet, &mut output) {
+                if sent.bytes.first() == Some(&early::EARLY_TYPE) {
+                    early_count += 1;
+                }
+                if is_handshake_datagram(&config, &sent.bytes) {
+                    initiation_count += 1;
+                }
+            }
+        }
+        // One initiation, then at most EARLY_BUDGET early-data datagrams; the
+        // queued originals stay queued for awgtun's normal flush.
+        assert_eq!(early_count, EARLY_BUDGET as usize);
+        assert_eq!(initiation_count, 1);
+
+        // Empty keepalives never ride early data.
+        assert!(encapsulate_packet(&state, &[], &mut output).is_empty());
     }
 }
