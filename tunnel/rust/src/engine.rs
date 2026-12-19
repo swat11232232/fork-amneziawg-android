@@ -1137,7 +1137,10 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
 /// local port. Every pool socket keeps receiving, so replies the server
 /// still addresses to the previous source port arrive until it roams to
 /// the new one on the first packet sent from it.
-async fn port_hopper(sockets: SocketSet, rotation: PortRotation) {
+///
+/// Returns `io::Result` only to share the engine task group's output type;
+/// the loop itself never exits.
+async fn port_hopper(sockets: SocketSet, rotation: PortRotation) -> io::Result<()> {
     loop {
         // Uniform delay inside the configured window so the hops
         // themselves are not a metronome either.
