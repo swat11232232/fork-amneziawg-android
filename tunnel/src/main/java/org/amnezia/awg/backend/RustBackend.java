@@ -348,6 +348,21 @@ public final class RustBackend implements Backend {
         return getState(tunnel);
     }
 
+    /**
+     * Best-effort stop of the {@link VpnService} instance, used on teardown so the
+     * service does not outlive the tunnel. The TUN interface itself is removed by
+     * closing its descriptor inside {@code awgTurnOff}; this only guarantees the
+     * service does not linger afterwards.
+     */
+    private void stopVpnService() {
+        try {
+            vpnService.get(2, TimeUnit.SECONDS).stopSelf();
+        } catch (final Exception ignored) {
+            // Already stopped/destroyed or never started: nothing left to do
+            // (teardown of the interface itself already happened above).
+        }
+    }
+
     private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state)
             throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
@@ -485,10 +500,13 @@ public final class RustBackend implements Backend {
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
-            awgTurnOff(handleToClose);
             try {
-                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) { }
+                awgTurnOff(handleToClose);
+            } finally {
+                // Even if native teardown misbehaves, the service must not
+                // linger holding the VPN session (and its key icon) open.
+                stopVpnService();
+            }
         }
 
         tunnel.onStateChange(state);

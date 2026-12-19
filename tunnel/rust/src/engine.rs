@@ -280,9 +280,18 @@ impl EngineRecord {
         let task = self.task.lock().take();
         if let Some(runtime) = runtime {
             if let Some(task) = task {
-                let _ = runtime.block_on(task);
+                // Bounded wait: a wedged engine task must not wedge
+                // teardown forever. Until the runtime (and the tun-rs
+                // device holding the TUN descriptor) is actually dropped,
+                // the Android TUN interface stays established — the VPN
+                // key icon remains and every route points into a dead
+                // tunnel. After the grace window, force the runtime down
+                // in the background instead of waiting indefinitely.
+                let _ = runtime.block_on(async {
+                    let _ = time::timeout(Duration::from_secs(5), task).await;
+                });
             }
-            runtime.shutdown_timeout(Duration::from_secs(2));
+            runtime.shutdown_background();
         }
     }
 
