@@ -17,19 +17,36 @@ public final class RustNative {
     /** Canonical UUIDv4 for the current tunnel session, or null before start. */
     public static native String awgGetSessionId(int handle);
 
-    /** Protobuf session metadata for the current tunnel session. */
+    /**
+     * Session metadata for the current tunnel session: the bare protobuf
+     * body of the ConnectRPC {@code GetSession} unary response.
+     */
     public static native byte[] awgGetSessionMetadata(int handle);
 
-    /** Protobuf metadata prefixed by the fixed AWGF frame header. */
+    /**
+     * ConnectRPC streaming body for the current tunnel session:
+     * envelope-framed protobuf holding one {@code StreamSession} item
+     * (including its per-session sequence number).
+     */
     public static native byte[] awgGetSessionFrame(int handle);
 
-    /** Convert a session JSON document to its canonical Protobuf payload. */
+    /**
+     * Convert a session JSON document to its canonical Protobuf payload
+     * via the ConnectRPC {@code PutSession} call.
+     */
     public static native byte[] awgMetadataFromJson(String json);
 
-    /** Convert a session XML document to its canonical Protobuf payload. */
+    /**
+     * Convert a session XML document to its canonical Protobuf payload
+     * via the ConnectRPC {@code PutSession} call.
+     */
     public static native byte[] awgMetadataFromXml(String xml);
 
-    /** Decode and validate an AWGF frame, returning its Protobuf payload. */
+    /**
+     * Decode and validate a ConnectRPC streaming body (as returned by
+     * {@link #awgGetSessionFrame}), returning its canonical Protobuf
+     * metadata payload.
+     */
     public static native byte[] awgDecodeSessionFrame(byte[] frame);
 
     public static native int awgGetSocketV4(int handle);
