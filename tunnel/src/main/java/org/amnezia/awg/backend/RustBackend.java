@@ -423,13 +423,17 @@ public final class RustBackend implements Backend {
 
             boolean engineStarted = false;
             try {
-                final int socketV4 = awgGetSocketV4(currentTunnelHandle);
-                if (socketV4 < 0 || !service.protect(socketV4))
+                // The engine keeps a pool of pre-bound sockets for port rotation; protect
+                // every one of them before the engine starts so a hop never sends through an
+                // unprotected descriptor.
+                final int socketFdCount = awgGetSocketFdCount(currentTunnelHandle);
+                if (socketFdCount <= 0)
                     throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -2);
-
-                final int socketV6 = awgGetSocketV6(currentTunnelHandle);
-                if (socketV6 >= 0 && !service.protect(socketV6))
-                    throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -2);
+                for (int i = 0; i < socketFdCount; i++) {
+                    final int socketFd = awgGetSocketFd(currentTunnelHandle, i);
+                    if (socketFd < 0 || !service.protect(socketFd))
+                        throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -2);
+                }
 
                 if (!awgStart(currentTunnelHandle))
                     throw new BackendException(Reason.RUST_ACTIVATION_ERROR_CODE, -3);

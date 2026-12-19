@@ -71,8 +71,65 @@ pub(crate) struct PeerConfig {
 pub(crate) struct ParsedConfig {
     pub(crate) private_key: [u8; 32],
     pub(crate) listen_port: u16,
+    pub(crate) port_rotation: Option<PortRotation>,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
+}
+
+/// Client-side local-port rotation ("port hopping"). The engine keeps a
+/// small pool of pre-bound UDP sockets and periodically switches the socket
+/// it sends from, so every hop changes the source port of the outer
+/// 5-tuple. The server follows the new port through ordinary AmneziaWG
+/// endpoint roaming and needs no support for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PortRotation {
+    pub(crate) min_secs: u32,
+    pub(crate) max_secs: u32,
+}
+
+impl PortRotation {
+    // Matches the practical guidance for AmneziaWG port rotation: frequent
+    // hops re-run the handshake for every rotation, so the default window
+    // is "a few minutes", drawn uniformly per hop.
+    const DEFAULT_MIN_SECS: u32 = 120;
+    const DEFAULT_MAX_SECS: u32 = 300;
+    const MIN_INTERVAL_SECS: u32 = 10;
+
+    /// `0` disables rotation, `N` pins the interval, `A-B` randomizes each
+    /// hop inside the inclusive range.
+    fn parse(value: &str) -> Result<Option<Self>, String> {
+        let invalid = || "invalid port rotation interval".to_owned();
+        let (min_secs, max_secs) = match value.split_once('-') {
+            Some((min, max)) => (
+                min.trim().parse::<u32>().map_err(|_| invalid())?,
+                max.trim().parse::<u32>().map_err(|_| invalid())?,
+            ),
+            None => {
+                let secs = value.parse::<u32>().map_err(|_| invalid())?;
+                (secs, secs)
+            }
+        };
+        if min_secs == 0 && max_secs == 0 {
+            return Ok(None);
+        }
+        if min_secs < Self::MIN_INTERVAL_SECS || max_secs < Self::MIN_INTERVAL_SECS {
+            return Err("port rotation interval must be at least 10 seconds".to_owned());
+        }
+        if max_secs < min_secs {
+            return Err("port rotation range is inverted".to_owned());
+        }
+        Ok(Some(Self {
+            min_secs,
+            max_secs,
+        }))
+    }
+
+    fn default_enabled() -> Option<Self> {
+        Some(Self {
+            min_secs: Self::DEFAULT_MIN_SECS,
+            max_secs: Self::DEFAULT_MAX_SECS,
+        })
+    }
 }
 
 fn parse_key(value: &str) -> Result<[u8; 32], String> {
@@ -120,6 +177,7 @@ fn is_amnezia_key(key: &str) -> bool {
 pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String> {
     let mut private_key: Option<Zeroizing<[u8; 32]>> = None;
     let mut listen_port = 0;
+    let mut port_rotation = PortRotation::default_enabled();
     let mut interface_amnezia = Zeroizing::new(String::new());
     let mut peers = Vec::new();
     let mut seen_public_keys = HashSet::new();
@@ -200,6 +258,9 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                     .parse::<u16>()
                     .map_err(|_| "invalid UDP listen port".to_owned())?;
             }
+            "port_rotation" => {
+                port_rotation = PortRotation::parse(value)?;
+            }
             "fwmark" => {
                 value
                     .parse::<u32>()
@@ -224,6 +285,13 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
         peers.push(peer);
     }
 
+    // A pinned local listen port exists for a reason (NAT pinholes,
+    // pre-handshake tricks), and rotation would silently break it — the
+    // same rule amneziawg-go applies to its port_rotation setting.
+    if listen_port != 0 {
+        port_rotation = None;
+    }
+
     let private_key = private_key.ok_or_else(|| "missing interface private key".to_owned())?;
     let amnezia = Amnezia3Config::parse(interface_amnezia.as_str())
         .map_err(|_| "invalid AmneziaWG interface settings".to_owned())?;
@@ -231,6 +299,7 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     Ok(ParsedConfig {
         private_key: *private_key,
         listen_port,
+        port_rotation,
         amnezia,
         peers,
     })
@@ -340,5 +409,66 @@ mod tests {
             "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nendpoint=vpn.example:51820\n"
         );
         assert!(parse_userspace_config(&config).is_err());
+    }
+
+    #[test]
+    fn parses_port_rotation_intervals() {
+        let prefix = format!("private_key={PRIVATE_KEY}\n");
+        let suffix = format!("public_key={PRIVATE_KEY}\nallowed_ip=10.0.0.0/8\n");
+
+        // Absent key keeps the default few-minutes window.
+        let parsed =
+            parse_userspace_config(&format!("{prefix}{suffix}")).expect("default configuration");
+        assert_eq!(
+            parsed.port_rotation,
+            Some(PortRotation {
+                min_secs: 120,
+                max_secs: 300
+            })
+        );
+
+        // "0" disables rotation entirely.
+        let parsed = parse_userspace_config(&format!("{prefix}port_rotation=0\n{suffix}"))
+            .expect("disabled rotation");
+        assert_eq!(parsed.port_rotation, None);
+
+        // A scalar pins the interval; a range randomizes each hop.
+        let parsed = parse_userspace_config(&format!("{prefix}port_rotation=60\n{suffix}"))
+            .expect("fixed rotation");
+        assert_eq!(
+            parsed.port_rotation,
+            Some(PortRotation {
+                min_secs: 60,
+                max_secs: 60
+            })
+        );
+        let parsed = parse_userspace_config(&format!("{prefix}port_rotation=30-90\n{suffix}"))
+            .expect("ranged rotation");
+        assert_eq!(
+            parsed.port_rotation,
+            Some(PortRotation {
+                min_secs: 30,
+                max_secs: 90
+            })
+        );
+
+        // Sub-ten-second hops would re-handshake constantly; inverted or
+        // malformed values are rejected outright.
+        assert!(
+            parse_userspace_config(&format!("{prefix}port_rotation=5\n{suffix}")).is_err()
+        );
+        assert!(
+            parse_userspace_config(&format!("{prefix}port_rotation=90-30\n{suffix}")).is_err()
+        );
+        assert!(
+            parse_userspace_config(&format!("{prefix}port_rotation=soon\n{suffix}")).is_err()
+        );
+
+        // An explicitly pinned listen port wins over rotation.
+        let parsed = parse_userspace_config(&format!(
+            "{prefix}listen_port=51820\nport_rotation=60\n{suffix}"
+        ))
+        .expect("pinned listen port");
+        assert_eq!(parsed.port_rotation, None);
     }
 }

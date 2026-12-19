@@ -36,6 +36,16 @@ public final class RustNative {
 
     public static native int awgGetSocketV6(int handle);
 
+    /** Number of UDP descriptors in the engine's port-rotation pool. */
+    public static native int awgGetSocketFdCount(int handle);
+
+    /**
+     * Pool UDP descriptor at {@code index} (IPv4 socket followed by its IPv6 companion), or -1
+     * when out of range. Every descriptor must be passed to {@code VpnService.protect} before
+     * {@link #awgStart} so port hops never send through an unprotected socket.
+     */
+    public static native int awgGetSocketFd(int handle, int index);
+
     public static native void awgTurnOff(int handle);
 
     public static native int awgTurnOn(String ifName, int tunFd, String settings);

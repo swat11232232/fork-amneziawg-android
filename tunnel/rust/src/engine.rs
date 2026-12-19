@@ -1,4 +1,4 @@
-use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::config::{parse_userspace_config, select_route, IpPrefix, PortRotation, Route};
 use crate::congestion::UdpPacer;
 use crate::frame::encode_frame;
 use crate::session::SessionMetadata;
@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::Interest;
@@ -38,6 +38,12 @@ const UDP_RECV_BATCH: usize = 8;
 // Upper bound on the datagrams merged into one GSO send, mirroring quinn's
 // own transmit cap so a train cannot outgrow the socket send buffer.
 const MAX_GSO_TRAIN: usize = 10;
+// Pre-bound local sockets cycled through by port rotation. Every socket is
+// bound and handed to VpnService.protect before the engine starts, so a hop
+// never has to create (and protect) a descriptor at runtime; all of them
+// keep receiving so replies addressed to the previous source port are not
+// lost while the server is still roaming to the new one.
+const SOCKET_POOL_SIZE: usize = 4;
 // Fixed WireGuard handshake-init/cookie-reply lengths before AWG padding.
 const HANDSHAKE_INIT_SIZE: usize = 148;
 const HANDSHAKE_RESPONSE_SIZE: usize = 92;
@@ -78,11 +84,18 @@ struct PacketActions {
     tunnel: Vec<Bytes>,
 }
 
+/// One hop target of the port-rotation pool: the IPv4 socket plus its
+/// same-port IPv6 companion (absent when the platform has no IPv6).
+struct UdpPair {
+    v4: StdUdpSocket,
+    v6: Option<StdUdpSocket>,
+}
+
 pub(crate) struct EngineRecord {
     state: Arc<Mutex<EngineState>>,
     tun_fd: Mutex<Option<OwnedFd>>,
-    udp4: Mutex<Option<StdUdpSocket>>,
-    udp6: Mutex<Option<StdUdpSocket>>,
+    udp: Mutex<Option<Vec<UdpPair>>>,
+    port_rotation: Option<PortRotation>,
     started: AtomicBool,
     start_lock: Mutex<()>,
     runtime: Mutex<Option<Runtime>>,
@@ -148,27 +161,49 @@ impl EngineRecord {
             });
         }
 
-        let udp4 = bind_udp_socket(
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), parsed.listen_port),
-            false,
-        )
-        .map_err(|_| "unable to open IPv4 UDP socket".to_owned())?;
-        let bound_listen_port = udp4
-            .local_addr()
-            .map_err(|_| "unable to determine UDP listen port".to_owned())?
-            .port();
+        // Rotation keeps several pre-bound sockets so a hop can switch the
+        // local source port without creating (and protecting) descriptors
+        // after the engine starts. The config parser already drops rotation
+        // when the user pinned a listen port.
+        let pool_size = if parsed.port_rotation.is_some() {
+            SOCKET_POOL_SIZE
+        } else {
+            1
+        };
+        let mut udp = Vec::with_capacity(pool_size);
+        for index in 0..pool_size {
+            // The first entry honours listen_port; the rest take ephemeral
+            // ports so the pool never collides with itself.
+            let requested_port = if index == 0 { parsed.listen_port } else { 0 };
+            let v4 = match bind_udp_socket(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), requested_port),
+                false,
+            ) {
+                Ok(socket) => socket,
+                // Only the first socket is mandatory; a later failure just
+                // leaves a smaller pool.
+                Err(_) if index > 0 => break,
+                Err(_) => return Err("unable to open IPv4 UDP socket".to_owned()),
+            };
+            let bound_listen_port = v4
+                .local_addr()
+                .map_err(|_| "unable to determine UDP listen port".to_owned())?
+                .port();
 
-        // Keep the dual-stack sockets on one port when the requested port was
-        // zero and the OS chose an ephemeral IPv4 port for us.
-        // Android devices without IPv6 support can still use IPv4 peers. If a
-        // configured peer requires IPv6, fail early instead of silently
-        // bringing up a tunnel that can never send packets to it.
-        let udp6 = bind_udp_socket(
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bound_listen_port),
-            true,
-        )
-        .ok();
-        if udp6.is_none()
+            // Keep the dual-stack sockets on one port: the IPv6 companion
+            // mirrors each pool entry's IPv4 port.
+            // Android devices without IPv6 support can still use IPv4 peers.
+            // If a configured peer requires IPv6, fail early instead of
+            // silently bringing up a tunnel that can never send packets to
+            // it.
+            let v6 = bind_udp_socket(
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bound_listen_port),
+                true,
+            )
+            .ok();
+            udp.push(UdpPair { v4, v6 });
+        }
+        if udp.iter().any(|pair| pair.v6.is_none())
             && peers
                 .iter()
                 .any(|peer| peer.endpoint.is_some_and(|endpoint| endpoint.is_ipv6()))
@@ -188,8 +223,8 @@ impl EngineRecord {
                 rate_limiter,
             })),
             tun_fd: Mutex::new(Some(tun_fd)),
-            udp4: Mutex::new(Some(udp4)),
-            udp6: Mutex::new(udp6),
+            udp: Mutex::new(Some(udp)),
+            port_rotation: parsed.port_rotation,
             started: AtomicBool::new(false),
             start_lock: Mutex::new(()),
             runtime: Mutex::new(None),
@@ -209,10 +244,9 @@ impl EngineRecord {
         let Some(tun_fd) = self.tun_fd.lock().take() else {
             return false;
         };
-        let Some(udp4) = self.udp4.lock().take() else {
+        let Some(udp) = self.udp.lock().take() else {
             return false;
         };
-        let udp6 = self.udp6.lock().take();
 
         let peer_count = self.state.lock().peers.len();
         *self.session.lock() = Some(SessionMetadata::new(peer_count));
@@ -231,8 +265,8 @@ impl EngineRecord {
         let task = runtime.spawn(run_engine(
             Arc::clone(&self.state),
             tun_fd,
-            udp4,
-            udp6,
+            udp,
+            self.port_rotation,
             receiver,
             startup_tx,
         ));
@@ -277,17 +311,20 @@ impl EngineRecord {
     }
 
     pub(crate) fn socket_v4_fd(&self) -> RawFd {
-        self.udp4
+        self.udp
             .lock()
             .as_ref()
-            .map(AsRawFd::as_raw_fd)
+            .and_then(|pool| pool.first())
+            .map(|pair| pair.v4.as_raw_fd())
             .unwrap_or(-1)
     }
 
     pub(crate) fn socket_v6_fd(&self) -> RawFd {
-        self.udp6
+        self.udp
             .lock()
             .as_ref()
+            .and_then(|pool| pool.first())
+            .and_then(|pair| pair.v6.as_ref())
             .map(AsRawFd::as_raw_fd)
             .unwrap_or(-1)
     }
@@ -476,20 +513,30 @@ impl AsyncUdpSocket {
     }
 }
 
+/// Live sockets for one rotation slot.
 #[derive(Clone)]
-struct SocketSet {
+struct SocketPair {
     v4: Arc<AsyncUdpSocket>,
     v6: Option<Arc<AsyncUdpSocket>>,
+}
+
+#[derive(Clone)]
+struct SocketSet {
+    pool: Vec<SocketPair>,
+    // Shared with the hop task: the index of the socket sends go out from.
+    // Receives keep running on every pool entry.
+    active: Arc<AtomicUsize>,
     amnezia: Amnezia3Config,
     pacer: Arc<UdpPacer>,
 }
 
 impl SocketSet {
     fn for_address(&self, address: SocketAddr) -> Option<Arc<AsyncUdpSocket>> {
+        let pair = self.pool.get(self.active.load(Ordering::Relaxed))?;
         if address.is_ipv4() {
-            Some(Arc::clone(&self.v4))
+            Some(Arc::clone(&pair.v4))
         } else {
-            self.v6.as_ref().map(Arc::clone)
+            pair.v6.as_ref().map(Arc::clone)
         }
     }
 }
@@ -497,8 +544,8 @@ impl SocketSet {
 async fn run_engine(
     state: Arc<Mutex<EngineState>>,
     tun_fd: OwnedFd,
-    udp4_std: StdUdpSocket,
-    udp6_std: Option<StdUdpSocket>,
+    udp_pool: Vec<UdpPair>,
+    port_rotation: Option<PortRotation>,
     mut stop: watch::Receiver<bool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
@@ -515,29 +562,39 @@ async fn run_engine(
         }
     };
 
-    let udp4 = match AsyncUdpSocket::new(udp4_std) {
-        Ok(socket) => Arc::new(socket),
-        Err(error) => {
-            let message = format!("failed to register IPv4 UDP socket: {error}");
-            eprintln!("[awg-rust] {message}");
-            let _ = startup.send(Err(message));
-            return;
-        }
-    };
-    let udp6 = match udp6_std.map(AsyncUdpSocket::new).transpose() {
-        Ok(socket) => socket.map(Arc::new),
-        Err(error) => {
-            let message = format!("failed to register IPv6 UDP socket: {error}");
-            eprintln!("[awg-rust] {message}");
-            let _ = startup.send(Err(message));
-            return;
-        }
-    };
+    let mut pool = Vec::with_capacity(udp_pool.len());
+    for pair in udp_pool {
+        let v4 = match AsyncUdpSocket::new(pair.v4) {
+            Ok(socket) => socket,
+            Err(error) => {
+                let message = format!("failed to register IPv4 UDP socket: {error}");
+                eprintln!("[awg-rust] {message}");
+                let _ = startup.send(Err(message));
+                return;
+            }
+        };
+        let v6 = match pair.v6 {
+            Some(socket) => match AsyncUdpSocket::new(socket) {
+                Ok(socket) => Some(socket),
+                Err(error) => {
+                    let message = format!("failed to register IPv6 UDP socket: {error}");
+                    eprintln!("[awg-rust] {message}");
+                    let _ = startup.send(Err(message));
+                    return;
+                }
+            },
+            None => None,
+        };
+        pool.push(SocketPair {
+            v4: Arc::new(v4),
+            v6: v6.map(Arc::new),
+        });
+    }
 
     let amnezia = state.lock().amnezia.clone();
     let sockets = SocketSet {
-        v4: udp4,
-        v6: udp6,
+        pool,
+        active: Arc::new(AtomicUsize::new(0)),
         amnezia,
         pacer: Arc::new(UdpPacer::new()),
     };
@@ -555,29 +612,34 @@ async fn run_engine(
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
-    tasks.spawn(network_to_tun(
-        Arc::clone(&sockets.v4),
-        sockets.clone(),
-        Arc::clone(&tun),
-        Arc::clone(&state),
-        Arc::clone(&tun_write_lock),
-        BytesMut::with_capacity(MAX_PACKET_SIZE),
-    ));
-    if let Some(udp6) = sockets.v6.as_ref() {
+    for pair in &sockets.pool {
         tasks.spawn(network_to_tun(
-            Arc::clone(udp6),
+            Arc::clone(&pair.v4),
             sockets.clone(),
             Arc::clone(&tun),
             Arc::clone(&state),
             Arc::clone(&tun_write_lock),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
         ));
+        if let Some(v6) = &pair.v6 {
+            tasks.spawn(network_to_tun(
+                Arc::clone(v6),
+                sockets.clone(),
+                Arc::clone(&tun),
+                Arc::clone(&state),
+                Arc::clone(&tun_write_lock),
+                BytesMut::with_capacity(MAX_PACKET_SIZE),
+            ));
+        }
     }
     tasks.spawn(tunnel_timers(
         Arc::clone(&state),
         sockets.clone(),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
+    if let Some(rotation) = port_rotation.filter(|_| sockets.pool.len() >= 2) {
+        tasks.spawn(port_hopper(sockets.clone(), rotation));
+    }
 
     loop {
         tokio::select! {
@@ -1070,6 +1132,51 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
     }
 }
 
+/// Periodically switch the socket sends go out from, so the outer 5-tuple
+/// of the tunnel changes and a long-lived flow never stays pinned to one
+/// local port. Every pool socket keeps receiving, so replies the server
+/// still addresses to the previous source port arrive until it roams to
+/// the new one on the first packet sent from it.
+async fn port_hopper(sockets: SocketSet, rotation: PortRotation) {
+    loop {
+        // Uniform delay inside the configured window so the hops
+        // themselves are not a metronome either.
+        let span = rotation
+            .max_secs
+            .saturating_sub(rotation.min_secs)
+            .saturating_add(1);
+        let offset = getrandom::u32()
+            .map(|sample| u64::from(sample % span))
+            .unwrap_or(0);
+        let delay = Duration::from_secs(u64::from(rotation.min_secs) + offset);
+        time::sleep(delay).await;
+
+        let pool_len = sockets.pool.len();
+        let current = sockets.active.load(Ordering::Relaxed);
+        let sample = getrandom::u32().unwrap_or(0);
+        let next = hop_target(current, pool_len, sample);
+        if next != current {
+            sockets.active.store(next, Ordering::Relaxed);
+            eprintln!("[awg-rust] port rotation: local socket {next}");
+        }
+    }
+}
+
+/// Map an unconstrained random sample onto a pool slot other than
+/// `current`. `pool_len < 2` has no other slot, so the active socket stays
+/// put.
+fn hop_target(current: usize, pool_len: usize, sample: u32) -> usize {
+    if pool_len < 2 {
+        return current;
+    }
+    let others = (pool_len - 1) as u32;
+    let mut next = (sample % others) as usize;
+    if next >= current {
+        next += 1;
+    }
+    next
+}
+
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
     static ENGINES: OnceLock<Mutex<HashMap<i32, Arc<EngineRecord>>>> = OnceLock::new();
     ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1109,6 +1216,28 @@ pub(crate) fn socket_v4_fd(handle: i32) -> RawFd {
 
 pub(crate) fn socket_v6_fd(handle: i32) -> RawFd {
     find(handle).map_or(-1, |engine| engine.socket_v6_fd())
+}
+
+/// Flat list of every UDP descriptor the engine may send from, in pool
+/// order. The Java side protects all of them before `awgStart`, which is
+/// what lets port rotation switch sockets at runtime without ever sending
+/// through an unprotected descriptor.
+pub(crate) fn socket_fds(handle: i32) -> Vec<RawFd> {
+    let Some(engine) = find(handle) else {
+        return Vec::new();
+    };
+    let udp = engine.udp.lock();
+    let Some(pool) = udp.as_ref() else {
+        return Vec::new();
+    };
+    let mut fds = Vec::with_capacity(pool.len() * 2);
+    for pair in pool {
+        fds.push(pair.v4.as_raw_fd());
+        if let Some(v6) = &pair.v6 {
+            fds.push(v6.as_raw_fd());
+        }
+    }
+    fds
 }
 
 pub(crate) fn stats_as_uapi(handle: i32) -> Option<String> {
@@ -1360,5 +1489,19 @@ mod tests {
         if let Ok(ipv6) = bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true) {
             assert_eq!(ipv6.local_addr().unwrap().port(), listen_port);
         }
+    }
+
+    #[test]
+    fn hop_target_never_repeats_the_active_socket() {
+        for current in 0..SOCKET_POOL_SIZE {
+            for sample in 0..64 {
+                let next = hop_target(current, SOCKET_POOL_SIZE, sample);
+                assert_ne!(next, current);
+                assert!(next < SOCKET_POOL_SIZE);
+            }
+        }
+        // A single-slot pool has nowhere to hop.
+        assert_eq!(hop_target(0, 1, 42), 0);
+        assert_eq!(hop_target(2, 1, 42), 2);
     }
 }

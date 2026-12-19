@@ -157,6 +157,36 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSocketV6(
     engine::socket_v6_fd(handle)
 }
 
+/// Number of UDP descriptors in the port-rotation pool. Java protects all
+/// of them before `awgStart`, which is what allows runtime port hops.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSocketFdCount(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jint,
+) -> jint {
+    engine::socket_fds(handle).len() as jint
+}
+
+/// The pool descriptor at `index`, or -1 when out of range. Indices walk
+/// the flat list returned by [`Java_org_amnezia_awg_RustNative_awgGetSocketFdCount`]:
+/// each IPv4 socket followed by its IPv6 companion, when present.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSocketFd(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jint,
+    index: jint,
+) -> jint {
+    if index < 0 {
+        return -1;
+    }
+    engine::socket_fds(handle)
+        .get(index as usize)
+        .copied()
+        .unwrap_or(-1) as jint
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetConfig<'local>(
     env: JNIEnv<'local>,

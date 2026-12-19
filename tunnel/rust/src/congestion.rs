@@ -16,6 +16,11 @@ const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const QUEUEING_RTT_MARGIN: Duration = Duration::from_millis(10);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const PROBE_GAINS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+// Uniform per-reservation jitter applied to every pacing interval. A paced
+// flow that emits a perfectly periodic packet train is trivially
+// recognizable as a tunnel; ±15% (mean-preserving, so the long-run rate is
+// unchanged) breaks the metronome without meaningfully hurting queueing.
+const PACING_JITTER: f64 = 0.15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CongestionState {
@@ -47,6 +52,9 @@ pub(crate) struct BbrLikeController {
     probe_cycle: usize,
     probe_rtt_until: Option<Instant>,
     next_send: Option<Instant>,
+    // Seeded xorshift64* state for the pacing jitter. An in-process PRNG
+    // avoids an entropy syscall per reservation at packet rates.
+    jitter_rng: u64,
 }
 
 impl BbrLikeController {
@@ -66,6 +74,7 @@ impl BbrLikeController {
             probe_cycle: 0,
             probe_rtt_until: None,
             next_send: None,
+            jitter_rng: seed_jitter_rng(),
         };
         controller.update_rates();
         controller
@@ -220,13 +229,30 @@ impl BbrLikeController {
     /// concurrent tasks cannot all sleep for the same interval and burst.
     pub(crate) fn reserve(&mut self, bytes: usize, now: Instant) -> Duration {
         self.tick(now);
-        let interval = duration_for_bytes(bytes.max(1) as u64, self.pacing_bps);
+        let interval =
+            duration_for_bytes(bytes.max(1) as u64, self.pacing_bps).mul_f64(self.next_jitter());
         let start = match self.next_send {
             Some(next) if next > now => next,
             _ => now,
         };
         self.next_send = Some(start + interval);
         start.saturating_duration_since(now)
+    }
+
+    /// One sample from the uniform [1 − PACING_JITTER, 1 + PACING_JITTER]
+    /// distribution. The mean is exactly 1.0, so jittering every reservation
+    /// changes the spacing between packets but not the average rate the
+    /// controller commits to.
+    fn next_jitter(&mut self) -> f64 {
+        let mut state = self.jitter_rng;
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        self.jitter_rng = state;
+        // xorshift64* mixed down to a 53-bit uniform in [0, 1).
+        let uniform = (state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64
+            * (1.0 / ((1u64 << 53) as f64));
+        1.0 + (uniform * 2.0 - 1.0) * PACING_JITTER
     }
 
     fn update_rates(&mut self) {
@@ -264,6 +290,17 @@ impl BbrLikeController {
             MAX_BANDWIDTH_BPS
         };
         self.pacing_bps = pacing.min(cwnd_rate).max(MIN_BANDWIDTH_BPS);
+    }
+}
+
+fn seed_jitter_rng() -> u64 {
+    let seed = (u64::from(getrandom::u32().unwrap_or(0x2545_F491)) << 32)
+        | u64::from(getrandom::u32().unwrap_or(0x4F6C_DD1D));
+    // xorshift must never run with an all-zero state.
+    if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
     }
 }
 
@@ -459,5 +496,30 @@ mod tests {
             duration_for_bytes(1000, 8_000_000_000),
             Duration::from_micros(1)
         );
+    }
+
+    #[test]
+    fn pacing_reservations_are_jittered_but_bounded_and_mean_preserving() {
+        let now = Instant::now();
+        let mut controller = BbrLikeController::new(now);
+        // The first reservation always lands at `now`; every later one is a
+        // jittered interval stacked on the previous send time.
+        assert_eq!(controller.reserve(1200, now), Duration::ZERO);
+        let base = duration_for_bytes(1200, controller.pacing_bps);
+        let lower = base.mul_f64(1.0 - PACING_JITTER);
+        let upper = base.mul_f64(1.0 + PACING_JITTER);
+
+        const SAMPLES: u32 = 512;
+        let mut previous = Duration::ZERO;
+        let mut total = Duration::ZERO;
+        for _ in 0..SAMPLES {
+            let cumulative = controller.reserve(1200, now);
+            let sample = cumulative - previous;
+            previous = cumulative;
+            assert!(sample >= lower && sample <= upper);
+            total += sample;
+        }
+        let mean = total / SAMPLES;
+        assert!(mean >= base.mul_f64(0.97) && mean <= base.mul_f64(1.03));
     }
 }
