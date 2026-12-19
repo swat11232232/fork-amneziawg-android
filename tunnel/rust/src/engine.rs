@@ -460,6 +460,7 @@ impl QuinnSocket {
         let state = UdpSocketState::new(UdpSockRef::from(&*io))?;
         let socket = Self { io, state };
         socket.disable_pmtudisc_probe()?;
+        socket.disable_udp_gro();
         Ok(socket)
     }
 
@@ -509,6 +510,24 @@ impl QuinnSocket {
             }
         }
         Ok(())
+    }
+
+    /// Turn `UDP_GRO` back off. quinn-udp enables generic receive offload
+    /// when the kernel offers it, letting the kernel coalesce datagrams and
+    /// report their boundaries only via the `UDP_GRO` control message
+    /// (`RecvMeta::stride`). That is a throughput optimisation this engine
+    /// does not need — the receive loop issues one `recvmmsg` per iteration
+    /// anyway — and some vendor kernels have shipped GRO implementations
+    /// whose stride reporting does not match the packed buffer, which
+    /// would silently corrupt the datagram split and drop handshake
+    /// responses. Plain one-datagram receives keep behaviour identical to
+    /// the pre-quinn path. Best-effort: kernels without `UDP_GRO` never
+    /// enabled it in the first place.
+    fn disable_udp_gro(&self) {
+        let fd = self.io.as_fd().as_raw_fd();
+        if let Err(error) = set_sockopt_i32(fd, libc::SOL_UDP, libc::UDP_GRO, 0) {
+            eprintln!("[awg-rust] unable to disable UDP_GRO: {error}");
+        }
     }
 
     fn sock_ref(&self) -> UdpSockRef<'_> {
@@ -856,15 +875,56 @@ async fn tun_to_network(
     input.resize(MAX_PACKET_SIZE, 0);
     output.resize(MAX_PACKET_SIZE, 0);
 
+    let mut logged_first_packet = false;
     loop {
-        let read = tun.recv(&mut input[..]).await?;
+        // tun-rs awaits readiness internally, so WouldBlock/Interrupted
+        // should never surface; retrying them anyway is free insurance
+        // against a platform readiness edge case killing the whole engine
+        // (and with it any chance of completing the handshake).
+        let read = match tun.recv(&mut input[..]).await {
+            Ok(read) => read,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
+        }
+        if !logged_first_packet {
+            logged_first_packet = true;
+            eprintln!("[awg-rust] first TUN packet read ({read} bytes)");
         }
 
         let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
         submit_network_packets(&outbound, packets).await;
     }
+}
+
+/// Decapsulate every datagram received in one buffer (a single datagram
+/// from a plain receive, or GRO segments from a quinn-udp receive).
+/// Synchronous on purpose: the EngineState lock and the crypto happen
+/// here, and the owned actions let callers drop the input borrow before
+/// awaiting the submit/TUN-write steps.
+fn collect_packet_actions(
+    state: &Arc<Mutex<EngineState>>,
+    source: SocketAddr,
+    datagrams: &[&[u8]],
+    output: &mut [u8],
+) -> (Vec<NetworkPacket>, Vec<Bytes>) {
+    let mut network = Vec::new();
+    let mut tunnel = Vec::new();
+    for datagram in datagrams {
+        let actions = decapsulate_packet(state, source, datagram, output);
+        network.extend(actions.network);
+        tunnel.extend(actions.tunnel);
+    }
+    (network, tunnel)
 }
 
 async fn network_to_tun(
@@ -878,45 +938,79 @@ async fn network_to_tun(
 ) -> io::Result<()> {
     // `input` was allocated with this socket's GRO-sized capacity by the
     // caller; keep that length instead of shrinking it to one datagram.
+    // (GRO is disabled on QuinnSocket, so the extra capacity is inert.)
     input.resize(input.capacity(), 0);
     output.resize(MAX_PACKET_SIZE, 0);
 
+    // quinn-udp performs the receive syscall (`recvmmsg` where available)
+    // on the nonblocking fd; the Tokio socket is only the readiness owner.
+    // A `WouldBlock` means "wait for readable", never spin.
+    //
+    // Any other error used to kill this task — and with it the whole
+    // engine, leaving the UI polling handshake stats of a dead tunnel
+    // forever ("Connecting..." with no way out). Some kernels/seccomp
+    // profiles make `recvmmsg` itself fail (ENOSYS/EINVAL class), so the
+    // first hard error now degrades this task permanently to a plain
+    // Tokio `recv_from` instead of dying. Losing individual datagrams to
+    // transient errors is fine (WireGuard retransmits its handshake);
+    // losing the receive task is not.
+    let mut use_plain_recv = false;
+    let mut logged_first_datagram = false;
+    let mut plain_recv_errors: u64 = 0;
+
     loop {
-        // quinn-udp performs the receive syscall (`recvmmsg` where
-        // available) on the nonblocking fd; the Tokio socket is only the
-        // readiness owner. A `WouldBlock` here means "wait for readable",
-        // never spin, and every other error is surfaced instead of being
-        // retried in a busy loop. Transport (ICMP) errors are not enabled,
-        // so no error-queue draining is needed before receiving.
-        let (result, meta) = {
-            let mut bufs = [IoSliceMut::new(&mut input[..])];
-            let mut meta = [RecvMeta::default()];
-            let result = socket.state.recv(socket.sock_ref(), &mut bufs, &mut meta);
-            (result, meta[0])
-        };
-        match result {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                socket.io.readable().await?;
-                continue;
+        let received = if use_plain_recv {
+            match socket.io.recv_from(&mut input[..]).await {
+                Ok((len, addr)) => Some((addr, len, len)),
+                Err(error) => {
+                    plain_recv_errors += 1;
+                    if plain_recv_errors == 1 || plain_recv_errors % 1000 == 0 {
+                        eprintln!(
+                            "[awg-rust] UDP receive (plain) failed ({plain_recv_errors} so far): {error}"
+                        );
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                    None
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
+        } else {
+            let (result, meta) = {
+                let mut bufs = [IoSliceMut::new(&mut input[..])];
+                let mut meta = [RecvMeta::default()];
+                let result = socket.state.recv(socket.sock_ref(), &mut bufs, &mut meta);
+                (result, meta[0])
+            };
+            match result {
+                Ok(_) => Some((meta.addr, meta.len, meta.stride)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    // Even a readiness error must not kill the task.
+                    let _ = socket.io.readable().await;
+                    None
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => None,
+                Err(error) => {
+                    eprintln!(
+                        "[awg-rust] quinn-udp receive failed: {error}; falling back to plain recv_from"
+                    );
+                    use_plain_recv = true;
+                    None
+                }
+            }
+        };
+
+        let Some((source, len, stride)) = received else {
+            continue;
+        };
+        if !logged_first_datagram {
+            logged_first_datagram = true;
+            eprintln!("[awg-rust] first UDP datagram received from {source} ({len} bytes)");
         }
 
-        // GRO may pack several datagrams (all from `meta.addr`) into this
-        // one buffer; each segment is an independent AWG datagram. Gather
-        // the actions first so no borrow of `input` lives across an await.
-        let (network, tunnel) = {
-            let mut network = Vec::new();
-            let mut tunnel = Vec::new();
-            for datagram in split_datagrams(&input[..], meta.len, meta.stride) {
-                let actions = decapsulate_packet(&state, meta.addr, datagram, &mut output[..]);
-                network.extend(actions.network);
-                tunnel.extend(actions.tunnel);
-            }
-            (network, tunnel)
-        };
+        // Gather the actions first so no borrow of `input` lives across an
+        // await. Without GRO, `stride == len` and this is one datagram.
+        let datagrams = split_datagrams(&input[..], len, stride);
+        let (network, tunnel) =
+            collect_packet_actions(&state, source, &datagrams, &mut output[..]);
 
         submit_network_packets(&outbound, network).await;
         for packet in tunnel {
@@ -952,7 +1046,23 @@ async fn write_tun_packet(
     // recent waiter per direction, so concurrent `send` calls could lose
     // wakeups. One writer at a time keeps `send` straightforwardly correct.
     let _write_guard = write_lock.lock().await;
-    let written = tun.send(packet).await?;
+    // tun-rs awaits writability internally; retry a surfaced
+    // WouldBlock/Interrupted (with a breath between attempts) rather than
+    // letting it tear down the receive task and the whole engine.
+    let written = loop {
+        match tun.send(packet).await {
+            Ok(written) => break written,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if written != packet.len() {
         return Err(io::Error::new(
             io::ErrorKind::WriteZero,
@@ -1260,6 +1370,7 @@ fn network_packets(
 async fn udp_mux_sender(sockets: SocketSet, mut rx: mpsc::Receiver<NetworkPacket>) -> io::Result<()> {
     let mut queues = StreamQueues::default();
     let mut closed = false;
+    let mut logged_first_send = false;
 
     loop {
         if !closed {
@@ -1290,6 +1401,14 @@ async fn udp_mux_sender(sockets: SocketSet, mut rx: mpsc::Receiver<NetworkPacket
 
         let packet = queues.pop_next().expect("queues reported non-empty");
         send_one_packet(&sockets, &packet).await;
+        if !logged_first_send {
+            logged_first_send = true;
+            eprintln!(
+                "[awg-rust] first UDP datagram handed to socket for {} ({} bytes)",
+                packet.endpoint,
+                packet.bytes.len()
+            );
+        }
     }
 }
 
@@ -1690,6 +1809,39 @@ mod tests {
             // fragment) before the socket is used for AmneziaWG traffic.
             assert_eq!(mtu_discover(&socket).unwrap(), libc::IP_PMTUDISC_DONT);
             assert_ne!(mtu_discover(&socket).unwrap(), libc::IP_PMTUDISC_PROBE);
+        });
+    }
+
+    #[test]
+    fn udp_gro_is_disabled_on_new_sockets() {
+        fn gro_enabled(socket: &QuinnSocket) -> io::Result<libc::c_int> {
+            let mut value: libc::c_int = -1;
+            let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+            let result = unsafe {
+                libc::getsockopt(
+                    socket.io.as_fd().as_raw_fd(),
+                    libc::SOL_UDP,
+                    libc::UDP_GRO,
+                    (&raw mut value).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            if result != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(value)
+        }
+
+        // A current_thread runtime is required to register the Tokio socket.
+        let runtime = RuntimeBuilder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let std_socket = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+            let socket = QuinnSocket::new(Arc::new(UdpSocket::from_std(std_socket).unwrap())).unwrap();
+            // quinn-udp enables UDP_GRO where the kernel offers it;
+            // QuinnSocket must turn it back off so receives are always
+            // single datagrams (no stride-based splitting to corrupt on
+            // kernels with imperfect GRO reporting).
+            assert_eq!(gro_enabled(&socket).unwrap(), 0);
         });
     }
 
