@@ -1769,7 +1769,3 @@ mod tests {
         }
     }
 }
-dr().unwrap().port(), listen_port);
-        }
-    }
-}
