@@ -15,6 +15,9 @@ bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 bytes = "1"
 getrandom = "0.4"
 jni = "0.21.1"
+# Direct dependency for resetting the PMTU-discovery socket options that
+# quinn-udp sets (see QuinnSocket::disable_pmtudisc_probe in engine.rs).
+libc = "0.2"
 parking_lot = "0.13"
 prost = "0.14"
 # UDP data path (recvmmsg/sendmsg, PKTINFO, GRO): no tracing/log features,
