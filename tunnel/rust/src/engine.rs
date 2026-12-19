@@ -9,21 +9,22 @@ use awgtun::noise::{Packet, PacketClassifier, Tunn, TunnResult};
 use awgtun::x25519::{PublicKey, StaticSecret};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
+use quinn_udp::{RecvMeta, Transmit, UdpSockRef, UdpSocketState};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
+use tun_rs::AsyncDevice;
 use zeroize::Zeroize;
 
 const MAX_PACKET_SIZE: usize = u16::MAX as usize;
@@ -91,7 +92,9 @@ impl EngineRecord {
         let private_key = StaticSecret::from(parsed.private_key);
         parsed.private_key.zeroize();
         validate_buffer_requirements(&parsed.amnezia)?;
-        set_nonblocking(tun_fd.as_raw_fd()).map_err(|_| "unable to prepare TUN descriptor".to_owned())?;
+        // The TUN descriptor stays blocking here: nobody touches it until
+        // tun-rs adopts it inside the runtime, and adoption (not a manual
+        // fcntl) is what switches it to nonblocking mode.
 
         let local_public_key = PublicKey::from(&private_key);
         let rate_limiter = Arc::new(RateLimiter::new(&local_public_key, HANDSHAKE_RATE_LIMIT));
@@ -382,17 +385,24 @@ fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocke
     Ok(socket.into())
 }
 
-fn set_nonblocking(fd: RawFd) -> io::Result<()> {
-    // The file descriptor is owned by the caller and remains open throughout
-    // this operation.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+/// Adopt the Android `VpnService` TUN descriptor as a tun-rs async device.
+///
+/// This replaces the previous hand-rolled `AsyncFd<OwnedFd>` registration
+/// plus raw `libc::read`/`libc::write` pump: tun-rs owns the descriptor,
+/// its nonblocking setup, and its readiness handling. `DeviceBuilder` is
+/// deliberately not used — on Android the interface itself (name, addresses,
+/// routes, MTU) is created by `VpnService.Builder` in Java, and there is no
+/// `/dev/net/tun` to open from Rust.
+fn adopt_tun(tun_fd: OwnedFd) -> io::Result<AsyncDevice> {
+    // SAFETY: `tun_fd` is the detached fd from
+    // `VpnService.Builder.establish().detachFd()`, transferred to Rust at
+    // the JNI boundary (see `jni::awgTurnOn`), so this is its sole owner.
+    // `into_raw_fd` moves that ownership into tun-rs; if adoption fails,
+    // tun-rs documentation states ownership was transferred on call, so
+    // the descriptor is closed exactly once and never double-closed here.
+    // Android TUN fds use raw-IP framing (`IFF_NO_PI`, no `IFF_VNET_HDR`),
+    // which is the framing `from_fd` requires on Linux/Android.
+    unsafe { AsyncDevice::from_fd(tun_fd.into_raw_fd()) }
 }
 
 fn next_peer_index(used: &mut HashSet<u32>) -> Result<u32, String> {
@@ -417,29 +427,74 @@ fn encode_hex(key: &[u8; 32]) -> String {
     output
 }
 
-fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
-    // SAFETY: OwnedFd holds the detached Android TUN descriptor. It remains
-    // the sole owner and is moved into AsyncFd, so the registered descriptor
-    // stays valid and unchanged until Tokio deregisters it.
-    unsafe { AsyncFd::register(fd) }.map_err(io::Error::from)
+/// One peer-facing UDP socket: Tokio owns readiness and the fd (which Java
+/// must be able to `VpnService.protect()` before the engine starts), while
+/// quinn-udp owns the actual send/receive syscalls.
+///
+/// `UdpSocketState::new` configures the socket for the datagram path
+/// (nonblocking, `IP_PKTINFO`/`IPV6_RECVPKTINFO`, ECN receive flags,
+/// PMTU-fragmentation/probe behaviour, and `UDP_GRO` where the kernel
+/// supports it). That is the whole point of adopting quinn-udp instead of
+/// calling `tokio::net::UdpSocket::send_to`/`recv_from`: batched
+/// `recvmmsg`, packet-info control messages, and GRO coalescing.
+struct QuinnSocket {
+    io: Arc<UdpSocket>,
+    state: UdpSocketState,
+}
+
+impl QuinnSocket {
+    fn new(io: Arc<UdpSocket>) -> io::Result<Self> {
+        let state = UdpSocketState::new(UdpSockRef::from(&*io))?;
+        Ok(Self { io, state })
+    }
+
+    fn sock_ref(&self) -> UdpSockRef<'_> {
+        UdpSockRef::from(&*self.io)
+    }
+
+    /// Receive-buffer size for this socket. With `UDP_GRO` the kernel may
+    /// coalesce up to `gro_segments()` datagrams into one buffer, so the
+    /// buffer has to hold that many maximum-size datagrams; without GRO
+    /// this is a single maximum-size datagram.
+    fn recv_buffer_size(&self) -> usize {
+        self.state.gro_segments().max(1).saturating_mul(MAX_PACKET_SIZE)
+    }
 }
 
 #[derive(Clone)]
 struct SocketSet {
-    v4: Arc<UdpSocket>,
-    v6: Option<Arc<UdpSocket>>,
+    v4: Arc<QuinnSocket>,
+    v6: Option<Arc<QuinnSocket>>,
     amnezia: Amnezia3Config,
     pacer: Arc<UdpPacer>,
 }
 
 impl SocketSet {
-    fn for_address(&self, address: SocketAddr) -> Option<Arc<UdpSocket>> {
+    fn for_address(&self, address: SocketAddr) -> Option<Arc<QuinnSocket>> {
         if address.is_ipv4() {
             Some(Arc::clone(&self.v4))
         } else {
             self.v6.as_ref().map(Arc::clone)
         }
     }
+}
+
+/// Split one quinn-udp receive buffer into individual datagrams.
+///
+/// Without GRO, `stride == len` and this yields the whole buffer. With GRO,
+/// datagrams are packed at `stride` increments and the last one may be
+/// shorter than `stride` (see [`RecvMeta::stride`]). A zero `stride` (empty
+/// datagram) yields nothing, matching the old "ignore empty datagrams"
+/// behaviour in `decapsulate_packet`.
+fn split_datagrams<'a>(buffer: &'a [u8], len: usize, stride: usize) -> Vec<&'a [u8]> {
+    let len = len.min(buffer.len());
+    if len == 0 {
+        return Vec::new();
+    }
+    if stride == 0 || stride >= len {
+        return vec![&buffer[..len]];
+    }
+    buffer[..len].chunks(stride).collect()
 }
 
 async fn run_engine(
@@ -450,17 +505,24 @@ async fn run_engine(
     mut stop: watch::Receiver<bool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
-    let tun = match register_tun(tun_fd) {
+    // Adopting the TUN and configuring the quinn-udp sockets happens here,
+    // inside the Tokio runtime spawned by `start`: both tun-rs'
+    // `AsyncDevice` and Tokio's socket registration are runtime-bound, and
+    // the startup oneshot below reports any failure back to that caller.
+    let tun = match adopt_tun(tun_fd) {
         Ok(tun) => Arc::new(tun),
         Err(error) => {
-            let message = format!("failed to register TUN descriptor: {error}");
+            let message = format!("failed to adopt TUN descriptor: {error}");
             eprintln!("[awg-rust] {message}");
             let _ = startup.send(Err(message));
             return;
         }
     };
 
-    let udp4 = match UdpSocket::from_std(udp4_std) {
+    let udp4 = match UdpSocket::from_std(udp4_std)
+        .map(Arc::new)
+        .and_then(QuinnSocket::new)
+    {
         Ok(socket) => Arc::new(socket),
         Err(error) => {
             let message = format!("failed to register IPv4 UDP socket: {error}");
@@ -469,14 +531,36 @@ async fn run_engine(
             return;
         }
     };
-    let udp6 = match udp6_std.map(UdpSocket::from_std).transpose() {
-        Ok(socket) => socket.map(Arc::new),
-        Err(error) => {
-            let message = format!("failed to register IPv6 UDP socket: {error}");
-            eprintln!("[awg-rust] {message}");
-            let _ = startup.send(Err(message));
-            return;
+
+    // IPv6 stays best-effort, as it was when the std sockets were bound:
+    // devices without IPv6 (or kernels refusing a quinn-udp sockopt) can
+    // still run IPv4-only peers. It is fatal only when a configured peer
+    // actually needs an IPv6 endpoint, which would otherwise blackhole.
+    let peer_needs_ipv6 = state
+        .lock()
+        .peers
+        .iter()
+        .any(|peer| peer.endpoint.is_some_and(|endpoint| endpoint.is_ipv6()));
+    let udp6 = match udp6_std {
+        Some(udp6_std) => {
+            match UdpSocket::from_std(udp6_std)
+                .map(Arc::new)
+                .and_then(QuinnSocket::new)
+            {
+                Ok(socket) => Some(Arc::new(socket)),
+                Err(error) => {
+                    let message = format!("failed to register IPv6 UDP socket: {error}");
+                    if peer_needs_ipv6 {
+                        eprintln!("[awg-rust] {message}");
+                        let _ = startup.send(Err(message));
+                        return;
+                    }
+                    eprintln!("[awg-rust] {message}; continuing without IPv6");
+                    None
+                }
+            }
         }
+        None => None,
     };
 
     let amnezia = state.lock().amnezia.clone();
@@ -506,7 +590,8 @@ async fn run_engine(
         Arc::clone(&tun),
         Arc::clone(&state),
         Arc::clone(&tun_write_lock),
-        BytesMut::with_capacity(MAX_PACKET_SIZE),
+        // Sized for quinn-udp GRO: one buffer may carry several datagrams.
+        BytesMut::with_capacity(sockets.v4.recv_buffer_size()),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     if let Some(udp6) = sockets.v6.as_ref() {
@@ -516,7 +601,7 @@ async fn run_engine(
             Arc::clone(&tun),
             Arc::clone(&state),
             Arc::clone(&tun_write_lock),
-            BytesMut::with_capacity(MAX_PACKET_SIZE),
+            BytesMut::with_capacity(udp6.recv_buffer_size()),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
         ));
     }
@@ -551,7 +636,7 @@ async fn run_engine(
 }
 
 async fn tun_to_network(
-    tun: Arc<AsyncFd<OwnedFd>>,
+    tun: Arc<AsyncDevice>,
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
     mut input: BytesMut,
@@ -561,7 +646,7 @@ async fn tun_to_network(
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let read = read_tun_packet(&tun, &mut input[..]).await?;
+        let read = tun.recv(&mut input[..]).await?;
         if read == 0 {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
@@ -572,24 +657,58 @@ async fn tun_to_network(
 }
 
 async fn network_to_tun(
-    socket: Arc<UdpSocket>,
+    socket: Arc<QuinnSocket>,
     sockets: SocketSet,
-    tun: Arc<AsyncFd<OwnedFd>>,
+    tun: Arc<AsyncDevice>,
     state: Arc<Mutex<EngineState>>,
     tun_write_lock: Arc<AsyncMutex<()>>,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
-    input.resize(MAX_PACKET_SIZE, 0);
+    // `input` was allocated with this socket's GRO-sized capacity by the
+    // caller; keep that length instead of shrinking it to one datagram.
+    input.resize(input.capacity(), 0);
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let (read, source) = socket.recv_from(&mut input[..]).await?;
-        let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
+        // quinn-udp performs the receive syscall (`recvmmsg` where
+        // available) on the nonblocking fd; the Tokio socket is only the
+        // readiness owner. A `WouldBlock` here means "wait for readable",
+        // never spin, and every other error is surfaced instead of being
+        // retried in a busy loop. Transport (ICMP) errors are not enabled,
+        // so no error-queue draining is needed before receiving.
+        let (result, meta) = {
+            let mut bufs = [IoSliceMut::new(&mut input[..])];
+            let mut meta = [RecvMeta::default()];
+            let result = socket.state.recv(socket.sock_ref(), &mut bufs, &mut meta);
+            (result, meta[0])
+        };
+        match result {
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                socket.io.readable().await?;
+                continue;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
 
-        send_network_packets(&sockets, actions.network).await;
+        // GRO may pack several datagrams (all from `meta.addr`) into this
+        // one buffer; each segment is an independent AWG datagram. Gather
+        // the actions first so no borrow of `input` lives across an await.
+        let (network, tunnel) = {
+            let mut network = Vec::new();
+            let mut tunnel = Vec::new();
+            for datagram in split_datagrams(&input[..], meta.len, meta.stride) {
+                let actions = decapsulate_packet(&state, meta.addr, datagram, &mut output[..]);
+                network.extend(actions.network);
+                tunnel.extend(actions.tunnel);
+            }
+            (network, tunnel)
+        };
 
-        for packet in actions.tunnel {
+        send_network_packets(&sockets, network).await;
+        for packet in tunnel {
             write_tun_packet(&tun, &tun_write_lock, &packet).await?;
         }
     }
@@ -612,65 +731,24 @@ async fn tunnel_timers(
     }
 }
 
-async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<usize> {
-    loop {
-        let mut readiness = tun.readable().await?;
-        match readiness.try_io(|inner| {
-            let result = unsafe {
-                libc::read(
-                    inner.get_ref().as_raw_fd(),
-                    output.as_mut_ptr().cast(),
-                    output.len(),
-                )
-            };
-            if result < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(result as usize)
-            }
-        }) {
-            Ok(Ok(read)) => return Ok(read),
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => continue,
-        }
-    }
-}
-
 async fn write_tun_packet(
-    tun: &AsyncFd<OwnedFd>,
+    tun: &AsyncDevice,
     write_lock: &AsyncMutex<()>,
     packet: &[u8],
 ) -> io::Result<()> {
+    // Serialise writers: the IPv4 and IPv6 receive tasks share one device,
+    // and tun-rs (like Tokio readiness generally) only wakes the most
+    // recent waiter per direction, so concurrent `send` calls could lose
+    // wakeups. One writer at a time keeps `send` straightforwardly correct.
     let _write_guard = write_lock.lock().await;
-    loop {
-        let mut readiness = tun.writable().await?;
-        match readiness.try_io(|inner| {
-            let result = unsafe {
-                libc::write(
-                    inner.get_ref().as_raw_fd(),
-                    packet.as_ptr().cast(),
-                    packet.len(),
-                )
-            };
-            if result < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(result as usize)
-            }
-        }) {
-            Ok(Ok(written)) if written == packet.len() => return Ok(()),
-            Ok(Ok(_)) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "TUN accepted a partial IP packet",
-                ));
-            }
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => continue,
-        }
+    let written = tun.send(packet).await?;
+    if written != packet.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "TUN accepted a partial IP packet",
+        ));
     }
+    Ok(())
 }
 
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
@@ -973,15 +1051,34 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
             sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
         }
 
-        match socket.send_to(&packet.bytes, packet.endpoint).await {
-            Ok(written) if written == packet.bytes.len() => {}
-            Ok(_) => {
-                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-                sockets.pacer.on_send_error(packet.endpoint);
-            }
-            Err(error) => {
-                eprintln!("[awg-rust] UDP send failed: {error}");
-                sockets.pacer.on_send_error(packet.endpoint);
+        // One datagram per `try_send`: no GSO segmentation of AWG packets,
+        // and no ECN/source-address rewriting, so the bytes and addressing
+        // on the wire are exactly what the previous `send_to` path sent.
+        // `try_send` (not the error-swallowing `send`) keeps failures
+        // visible to the pacer, as before.
+        let transmit = Transmit {
+            destination: packet.endpoint,
+            ecn: None,
+            contents: &packet.bytes,
+            segment_size: None,
+            src_ip: None,
+        };
+        loop {
+            match socket.state.try_send(socket.sock_ref(), &transmit) {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if let Err(error) = socket.io.writable().await {
+                        eprintln!("[awg-rust] UDP send failed: {error}");
+                        sockets.pacer.on_send_error(packet.endpoint);
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    eprintln!("[awg-rust] UDP send failed: {error}");
+                    sockets.pacer.on_send_error(packet.endpoint);
+                    break;
+                }
             }
         }
     }
@@ -1266,6 +1363,80 @@ mod tests {
     fn hexadecimal_key_encoding_is_exactly_64_lowercase_characters() {
         let key = [0xab; 32];
         assert_eq!(encode_hex(&key), "ab".repeat(32));
+    }
+
+    #[test]
+    fn gro_receive_buffer_splits_into_individual_datagrams() {
+        // No GRO: stride covers the whole buffer, one datagram.
+        let buffer = b"hello awg";
+        assert_eq!(split_datagrams(buffer, 9, 9), vec![&b"hello awg"[..]]);
+
+        // GRO: three datagrams packed at a fixed stride, last one shorter.
+        let packed = b"AAAABBBBCC";
+        assert_eq!(
+            split_datagrams(packed, 10, 4),
+            vec![&b"AAAA"[..], &b"BBBB"[..], &b"CC"[..]],
+        );
+
+        // Zero stride with a zero length is an empty datagram: nothing to
+        // decapsulate (the caller then simply waits for the next packet).
+        assert!(split_datagrams(buffer, 0, 0).is_empty());
+        // A bogus zero stride with bytes present must not lose the bytes.
+        assert_eq!(split_datagrams(buffer, 9, 0), vec![&b"hello awg"[..]]);
+        // Lengths are clamped to the buffer the caller actually owns.
+        assert_eq!(split_datagrams(buffer, 4096, 4096), vec![&b"hello awg"[..]]);
+    }
+
+    #[tokio::test]
+    async fn quinn_udp_loopback_reports_the_datagram_source() {
+        let receiver_std = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let receiver_addr = receiver_std.local_addr().unwrap();
+        let receiver =
+            QuinnSocket::new(Arc::new(UdpSocket::from_std(receiver_std).unwrap())).unwrap();
+
+        let sender_std = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let sender = QuinnSocket::new(Arc::new(UdpSocket::from_std(sender_std).unwrap())).unwrap();
+        let sender_addr = sender.io.local_addr().unwrap();
+
+        sender
+            .state
+            .try_send(
+                sender.sock_ref(),
+                &Transmit {
+                    destination: receiver_addr,
+                    ecn: None,
+                    contents: b"hello awg",
+                    segment_size: None,
+                    src_ip: None,
+                },
+            )
+            .unwrap();
+
+        let mut buffer = vec![0u8; 2048];
+        let meta = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (result, meta) = {
+                    let mut bufs = [IoSliceMut::new(&mut buffer[..])];
+                    let mut meta = [RecvMeta::default()];
+                    let result = receiver.state.recv(receiver.sock_ref(), &mut bufs, &mut meta);
+                    (result, meta[0])
+                };
+                match result {
+                    Ok(_) => return meta,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        receiver.io.readable().await.unwrap();
+                    }
+                    Err(error) => panic!("quinn-udp receive failed: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("loopback datagram timed out");
+
+        assert_eq!(meta.addr, sender_addr);
+        assert_eq!(&buffer[..meta.len], b"hello awg");
+        // A single sent datagram must come back as a single segment, GRO or not.
+        assert_eq!(split_datagrams(&buffer, meta.len, meta.stride).len(), 1);
     }
 
     #[test]

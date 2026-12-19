@@ -2,7 +2,7 @@
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
 
-This is an Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg). The userspace tunnel engine is Rust: the AmneziaWG/WireGuard protocol and X25519 operations are provided by [awgtun](https://github.com/AYastrebov/awgtun), and the Android packet pumps use Tokio and `Bytes`. Android's `VpnService`, UI, and kernel-module/`awg-quick` integration remain platform glue.
+This is an Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg). The userspace tunnel engine is Rust: the AmneziaWG/WireGuard protocol and X25519 operations are provided by [awgtun](https://github.com/AYastrebov/awgtun), and the Android packet pumps use [tun-rs](https://docs.rs/tun-rs), [quinn-udp](https://docs.rs/quinn-udp), Tokio and `Bytes`. Android's `VpnService`, UI, and kernel-module/`awg-quick` integration remain platform glue.
 
 ## Building
 
@@ -20,6 +20,14 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
 The Gradle build compiles the Rust JNI library for all four Android ABIs and packages it with the tunnel library. JVM unit tests also build the host Rust library so key/config tests can exercise the same awgtun X25519 implementation.
 
 macOS users may need [flock(1)](https://github.com/discoteq/flock).
+
+## Packet I/O layer: tun-rs + quinn-udp
+
+All TUN and UDP packet movement in `tunnel/rust/src/engine.rs` goes through two dedicated crates; the hand-rolled `AsyncFd` + raw `libc::read`/`write` TUN pump and the `tokio::net::UdpSocket::send_to`/`recv_from` UDP path are gone (the direct `libc` dependency went with them).
+
+- **TUN — tun-rs.** The fd produced by `VpnService.Builder.establish().detachFd()` in Java is adopted in Rust with `tun_rs::AsyncDevice::from_fd` (unsafe; Android TUN fds are raw-IP `IFF_NO_PI` with no `IFF_VNET_HDR`, which is the framing adoption requires). Adoption happens inside the engine's Tokio runtime, transfers ownership exactly once — including on setup failure — and is what puts the fd into nonblocking mode. `DeviceBuilder` is deliberately *not* used: on Android there is no `/dev/net/tun` to open and no privilege to configure an interface with; `VpnService` owns the name, addresses, routes and MTU. The `address-management` feature is disabled for the same reason; only `async` (Tokio) is enabled.
+- **UDP — quinn-udp.** Each socket is a `QuinnSocket`: a Tokio `UdpSocket` stays the readiness owner and the fd that Java `VpnService.protect()`s via `awgGetSocketV4/V6` (that JNI/Java contract is unchanged), while a `quinn_udp::UdpSocketState` performs the actual syscalls — `try_send`/`recv` (`sendmsg`/`recvmmsg` batching, packet-info control messages, PMTU probing, `UDP_GRO` where the kernel offers it). `WouldBlock` waits on `readable()`/`writable()`; other errors are surfaced (logged, pacer notified, or returned) rather than retried in a busy loop. Sends use `ecn: None`, `segment_size: None`, `src_ip: None`, so AWG datagram bytes and addressing on the wire are exactly what they were before — no ECN marking, no GSO splitting of WireGuard packets.
+- **GRO receive handling.** With `UDP_GRO` one `recv` may return several coalesced datagrams in a single buffer, delimited by `RecvMeta::stride`. Receive buffers are therefore sized `gro_segments() × 64 KiB`, and `split_datagrams` hands each segment to `decapsulate_packet` as an independent AWG datagram from the same source; without GRO (`stride == len`) this degenerates to the previous one-datagram path. Configure-time behaviour inherited from quinn-udp is worth knowing: it enables PMTU discovery (IPv4 uses `IP_PMTUDISC_PROBE`, which still fragments oversized datagrams at the source rather than blackholing them; IPv6 requests `IPV6_DONTFRAG`, so an oversized IPv6 datagram now errors/drops instead of being source-fragmented). Typical AmneziaWG profiles (1280-byte inner MTU plus modest padding) stay well below path MTU and are unaffected. IPv6 socket setup remains best-effort when no peer endpoint is IPv6, and is a startup error only when a configured peer needs it.
 
 ## Autonomous Rust fast path
 

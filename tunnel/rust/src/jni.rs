@@ -262,7 +262,11 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgVersion<'local>(
     env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jstring {
-    env.new_string(concat!("awg-rust ", env!("CARGO_PKG_VERSION"), " / awgtun 0.12.0"))
+    env.new_string(concat!(
+        "awg-rust ",
+        env!("CARGO_PKG_VERSION"),
+        " / awgtun 0.12.0 / tun-rs + quinn-udp I/O"
+    ))
         .map(JString::into_raw)
         .unwrap_or(ptr::null_mut())
 }
