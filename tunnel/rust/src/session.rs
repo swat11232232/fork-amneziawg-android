@@ -222,7 +222,7 @@ impl SessionService for SessionServiceImpl {
             sequence: self.sequence,
             ..Default::default()
         };
-        Ok(Response::stream_ok(futures::stream::iter([Ok(item)])))
+        Response::stream_ok(futures::stream::iter([Ok(item)]))
     }
 }
 
