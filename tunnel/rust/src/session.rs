@@ -13,9 +13,11 @@
 //! bytes, replacing the former hand-rolled AWGF framing.
 
 use crate::proto::awg::session::v1::{
-    GetSessionRequest, PutSessionRequest, SessionMetadata, SessionService, SessionServiceExt,
+    GetSessionRequest, PutSessionRequest, SessionService, SessionServiceExt,
     StreamSessionRequest, StreamSessionResponse,
 };
+
+pub(crate) use crate::proto::awg::session::v1::SessionMetadata;
 use buffa::Message;
 use connectrpc::{
     ConnectError, ErrorCode, RequestContext, Response, Router, ServiceRequest, ServiceResult,
@@ -177,7 +179,7 @@ impl SessionService for SessionServiceImpl {
         _request: ServiceRequest<'_, GetSessionRequest>,
     ) -> ServiceResult<SessionMetadata> {
         match &self.current {
-            Some(metadata) => Ok(Response::ok(metadata.clone())),
+            Some(metadata) => Response::ok(metadata.clone()),
             None => Err(ConnectError::new(
                 ErrorCode::Unavailable,
                 "no active tunnel session",
@@ -199,7 +201,7 @@ impl SessionService for SessionServiceImpl {
         metadata
             .validate()
             .map_err(|error| ConnectError::new(ErrorCode::InvalidArgument, error.to_string()))?;
-        Ok(Response::ok(metadata))
+        Response::ok(metadata)
     }
 
     async fn stream_session(
