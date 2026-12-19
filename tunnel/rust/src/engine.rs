@@ -1,6 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
 use crate::congestion::UdpPacer;
-use crate::frame::encode_frame;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
@@ -312,23 +311,24 @@ impl EngineRecord {
             .map(|id| id.to_string())
     }
 
-    fn session_metadata(&self) -> Option<Vec<u8>> {
-        let session = self.session.lock();
-        session.as_ref().map(SessionMetadata::encode_protobuf)
+    fn session_snapshot(&self) -> Option<SessionMetadata> {
+        self.session.lock().clone()
     }
 
-    fn session_frame(&self) -> Option<Vec<u8>> {
+    /// Clone the current session metadata together with the next
+    /// stream sequence number (handed out monotonically, starting at
+    /// 0, exactly as the former AWGF frame header did).
+    fn session_stream_snapshot(&self) -> Option<(SessionMetadata, u64)> {
         let session = self.session.lock();
-        let session = session.as_ref()?;
-        let id = session.uuid().ok()?;
-        let payload = session.encode_protobuf();
+        let metadata = session.as_ref()?.clone();
+        metadata.validate().ok()?;
         let sequence = {
             let mut next = self.session_sequence.lock();
             let current = *next;
             *next = (*next).wrapping_add(1);
             current
         };
-        encode_frame(&payload, sequence, id).ok()
+        Some((metadata, sequence))
     }
 
     pub(crate) fn stats_as_uapi(&self) -> String {
@@ -1390,12 +1390,12 @@ pub(crate) fn session_id(handle: i32) -> Option<String> {
     find(handle).and_then(|engine| engine.session_id())
 }
 
-pub(crate) fn session_metadata(handle: i32) -> Option<Vec<u8>> {
-    find(handle).and_then(|engine| engine.session_metadata())
+pub(crate) fn session_snapshot(handle: i32) -> Option<SessionMetadata> {
+    find(handle).and_then(|engine| engine.session_snapshot())
 }
 
-pub(crate) fn session_frame(handle: i32) -> Option<Vec<u8>> {
-    find(handle).and_then(|engine| engine.session_frame())
+pub(crate) fn session_stream_snapshot(handle: i32) -> Option<(SessionMetadata, u64)> {
+    find(handle).and_then(|engine| engine.session_stream_snapshot())
 }
 
 fn find(handle: i32) -> Option<Arc<EngineRecord>> {
@@ -1766,6 +1766,10 @@ mod tests {
 
         if let Ok(ipv6) = bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true) {
             assert_eq!(ipv6.local_addr().unwrap().port(), listen_port);
+        }
+    }
+}
+dr().unwrap().port(), listen_port);
         }
     }
 }

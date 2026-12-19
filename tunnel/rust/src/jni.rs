@@ -1,4 +1,7 @@
-use crate::session::{CodecError, SessionMetadata};
+use crate::session::{
+    canonicalize_session, decode_session_stream, fetch_session_bytes, stream_session_bytes,
+    CodecError, SessionMetadata,
+};
 use crate::{engine, key};
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jstring, JNI_FALSE, JNI_TRUE};
@@ -8,42 +11,14 @@ use std::os::unix::io::FromRawFd;
 use std::ptr;
 use zeroize::Zeroize;
 
-fn metadata_result(
-    env: &mut JNIEnv<'_>,
-    result: Result<SessionMetadata, CodecError>,
-) -> jbyteArray {
+fn bytes_result(env: &mut JNIEnv<'_>, result: Result<Vec<u8>, CodecError>) -> jbyteArray {
     match result {
-        Ok(metadata) => env
-            .byte_array_from_slice(&metadata.encode_protobuf())
+        Ok(bytes) => env
+            .byte_array_from_slice(&bytes)
             .map(JByteArray::into_raw)
             .unwrap_or(ptr::null_mut()),
         Err(error) => {
             let _ = env.throw_new("java/lang/IllegalArgumentException", error.to_string());
-            ptr::null_mut()
-        }
-    }
-}
-
-fn decode_frame_result(env: &mut JNIEnv<'_>, input: &[u8]) -> jbyteArray {
-    let result: Result<Vec<u8>, String> = crate::frame::parse(input)
-        .map_err(|error| error.to_string())
-        .and_then(|frame| {
-            let metadata = SessionMetadata::decode_protobuf(frame.payload())
-                .map_err(|error| error.to_string())?;
-            let payload_id = metadata.uuid().map_err(|error| error.to_string())?;
-            if payload_id != frame.session_id() {
-                return Err("frame and Protobuf session UUIDs do not match".to_owned());
-            }
-            Ok(metadata.encode_protobuf())
-        });
-
-    match result {
-        Ok(metadata) => env
-            .byte_array_from_slice(&metadata)
-            .map(JByteArray::into_raw)
-            .unwrap_or(ptr::null_mut()),
-        Err(error) => {
-            let _ = env.throw_new("java/lang/IllegalArgumentException", error);
             ptr::null_mut()
         }
     }
@@ -177,22 +152,30 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSessionId<'local>(
     _class: JClass,
     handle: jint,
 ) -> jstring {
-    let Some(id) = engine::session_id(handle) else {
+    let result = engine::session_snapshot(handle)
+        .and_then(|snapshot| fetch_session_bytes(snapshot).ok())
+        .and_then(|bytes| SessionMetadata::decode_message(&bytes).ok())
+        .and_then(|metadata| metadata.uuid().ok());
+    let Some(id) = result else {
         return ptr::null_mut();
     };
-    env.new_string(id)
+    env.new_string(id.to_string())
         .map(JString::into_raw)
         .unwrap_or(ptr::null_mut())
 }
 
-/// Return the canonical Protobuf payload for the current tunnel session.
+/// Return the canonical Protobuf payload for the current tunnel session,
+/// fetched through the in-process ConnectRPC `GetSession` call.
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSessionMetadata(
     env: JNIEnv,
     _class: JClass,
     handle: jint,
 ) -> jbyteArray {
-    let Some(metadata) = engine::session_metadata(handle) else {
+    let Some(snapshot) = engine::session_snapshot(handle) else {
+        return ptr::null_mut();
+    };
+    let Ok(metadata) = fetch_session_bytes(snapshot) else {
         return ptr::null_mut();
     };
     env.byte_array_from_slice(&metadata)
@@ -200,14 +183,19 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSessionMetadata(
         .unwrap_or(ptr::null_mut())
 }
 
-/// Return the same payload with the zero-copy-friendly fixed header attached.
+/// Return the ConnectRPC streaming body for the current tunnel session:
+/// envelope-framed protobuf holding one `StreamSession` item (including
+/// the per-session sequence number).
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSessionFrame(
     env: JNIEnv,
     _class: JClass,
     handle: jint,
 ) -> jbyteArray {
-    let Some(frame) = engine::session_frame(handle) else {
+    let Some((snapshot, sequence)) = engine::session_stream_snapshot(handle) else {
+        return ptr::null_mut();
+    };
+    let Ok(frame) = stream_session_bytes(snapshot, sequence) else {
         return ptr::null_mut();
     };
     env.byte_array_from_slice(&frame)
@@ -215,7 +203,8 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSessionFrame(
         .unwrap_or(ptr::null_mut())
 }
 
-/// Convert runtime JSON into the canonical Protobuf metadata payload.
+/// Convert runtime JSON into the canonical Protobuf metadata payload
+/// through the ConnectRPC `PutSession` call.
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgMetadataFromJson<'local>(
     mut env: JNIEnv<'local>,
@@ -226,10 +215,13 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgMetadataFromJson<'loca
         return ptr::null_mut();
     };
     let input: String = input.into();
-    metadata_result(&mut env, SessionMetadata::from_json(&input))
+    let result = SessionMetadata::from_json(&input)
+        .and_then(|metadata| canonicalize_session(&metadata));
+    bytes_result(&mut env, result)
 }
 
-/// Convert runtime XML into the canonical Protobuf metadata payload.
+/// Convert runtime XML into the canonical Protobuf metadata payload
+/// through the ConnectRPC `PutSession` call.
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgMetadataFromXml<'local>(
     mut env: JNIEnv<'local>,
@@ -240,11 +232,14 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgMetadataFromXml<'local
         return ptr::null_mut();
     };
     let input: String = input.into();
-    metadata_result(&mut env, SessionMetadata::from_xml(&input))
+    let result = SessionMetadata::from_xml(&input)
+        .and_then(|metadata| canonicalize_session(&metadata));
+    bytes_result(&mut env, result)
 }
 
-/// Decode an AWGF frame using its borrowed payload view and return canonical
-/// Protobuf metadata. The header and payload UUIDs must agree.
+/// Decode a ConnectRPC streaming body (as returned by
+/// `awgGetSessionFrame`), validate the metadata it carries, and return
+/// the canonical Protobuf payload.
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgDecodeSessionFrame<'local>(
     mut env: JNIEnv<'local>,
@@ -254,7 +249,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgDecodeSessionFrame<'lo
     let Ok(input) = env.convert_byte_array(&frame) else {
         return ptr::null_mut();
     };
-    decode_frame_result(&mut env, &input)
+    bytes_result(&mut env, decode_session_stream(&input))
 }
 
 #[no_mangle]
@@ -265,7 +260,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgVersion<'local>(
     env.new_string(concat!(
         "awg-rust ",
         env!("CARGO_PKG_VERSION"),
-        " / awgtun 0.12.0 / tun-rs + quinn-udp I/O"
+        " / awgtun 0.12.0 / tun-rs + quinn-udp I/O / ConnectRPC session service"
     ))
         .map(JString::into_raw)
         .unwrap_or(ptr::null_mut())
