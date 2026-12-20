@@ -29,7 +29,7 @@ protobuf {
     }
     plugins {
         create("connect-kotlin") {
-            artifact = "com.connectrpc:protoc-gen-connect-kotlin:$connectKotlinVersion:jvm8@jar"
+            artifact = "com.connectrpc:protoc-gen-connect-kotlin:$connectKotlinVersion"
         }
     }
     generateProtoTasks {
