@@ -17,23 +17,14 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125"
 ./gradlew assembleRelease
 ```
 
-The Gradle build compiles the Rust JNI library for all four Android ABIs and packages it with the tunnel library. JVM unit tests also build the host Rust library so key/config tests can exercise the same awgtun X25519 implementation.
+The Gradle build compiles the Rust JNI library for all four Android ABIs and packages it with the tunnel library. Rust ConnectRPC bindings are generated from the shared schema using a vendored `protoc`; Android generates its lite messages and Connect-Kotlin client from that same schema. JVM unit tests also build the host Rust library so key/config tests can exercise the same awgtun X25519 implementation.
 
 macOS users may need [flock(1)](https://github.com/discoteq/flock).
 
 ## Autonomous Rust fast path
 
-The userspace engine now includes four related, autonomous mechanisms:
+The userspace engine includes these related mechanisms:
 
 - **BBR-like UDP pacing** (`tunnel/rust/src/congestion.rs`): each peer endpoint has its own Startup/Drain/ProbeBW/ProbeRTT-style controller. It uses awgtun's handshake RTT, downstream loss estimate, and received-byte counters; no sysctl, root operation, or manual tuning is required. UDP has no per-packet ACK equivalent in this engine, so this is deliberately a BBR-inspired approximation, not the Linux TCP BBR algorithm. Handshake and cookie control datagrams bypass the data pacing queue, and packet bytes are not modified.
-- **Protobuf session metadata** (`tunnel/rust/proto/session.proto` and `src/session.rs`): a small `SessionMetadata` message contains a 16-byte UUIDv4, creation time, and peer count. Runtime JSON and XML inputs are converted to the same canonical Protobuf payload. `RustNative.awgMetadataFromJson` and `awgMetadataFromXml` expose the conversion to Android; `awgGetSessionMetadata` returns the current session's payload.
-- **Zero-copy AWGF framing** (`src/frame.rs`): a 36-byte, alignment-one header with explicit little-endian lengths and a borrowed payload view. `bytemuck` checks the cast, and `parse_prefix` supports concatenated frames without copying the Protobuf payload. `RustNative.awgGetSessionFrame` returns this framed representation; `awgDecodeSessionFrame` validates both UUIDs and decodes the borrowed payload. AWGF is an auxiliary metadata format and is **not** inserted into AmneziaWG/WireGuard packets.
-- **Per-session UUIDv4**: `SessionMetadata::new` calls `Uuid::new_v4()` when an engine is actually started. `RustNative.awgGetSessionId` exposes the canonical UUID string; stopping and starting a tunnel creates a new identity.
-
-A metadata JSON document looks like:
-
-```json
-{"sessionId":"00112233-4455-4677-8899-aabbccddeeff","createdAtUnixMs":1700000000123,"peerCount":2}
-```
-
-The equivalent XML root is `<session>` with `sessionId`, `createdAtUnixMs`, and `peerCount` elements. Snake-case field aliases are accepted as well. UUIDs supplied to the text codecs must be version 4; newly started tunnel sessions always generate their own.
+- **ConnectRPC session metadata** (`proto/awg/session/v1/session.proto`): the schema generates the Rust service and the Android Connect-Kotlin client. While a userspace tunnel is active, Rust serves `SessionService.GetSessionMetadata` on an ephemeral `127.0.0.1` port. JNI exposes only that port; `TunnelManager.getSessionMetadata` uses the generated RPC client and returns the session UUIDv4, creation time, and peer count. The listener is read-only, loopback-only, and stopped with the tunnel. Android cleartext traffic is allowed only for `localhost`; this RPC is not part of AmneziaWG/WireGuard packets.
+- **Per-session UUIDv4**: a new identity is created when a tunnel engine starts. The ConnectRPC response is the Android API for reading it; stopping and starting a tunnel creates a new identity.

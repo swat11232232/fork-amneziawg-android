@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package awg.session.v1;
+
+option java_package = "org.amnezia.awg.rpc.session.v1";
+option java_multiple_files = true;
+option java_outer_classname = "SessionProto";
+
+// Read-only metadata for the active userspace tunnel session.
+message GetSessionMetadataRequest {}
+
+message SessionMetadata {
+  // Sixteen bytes of an RFC 4122 version-4 UUID, in network byte order.
+  bytes session_id = 1;
+  uint64 created_at_unix_ms = 2;
+  uint32 peer_count = 3;
+}
+
+// The service is served by the Rust tunnel engine on an ephemeral IPv4
+// loopback port and is available only while the session is active.
+service SessionService {
+  rpc GetSessionMetadata(GetSessionMetadataRequest) returns (SessionMetadata);
+}

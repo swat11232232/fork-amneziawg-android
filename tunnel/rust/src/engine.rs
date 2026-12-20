@@ -1,6 +1,6 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
 use crate::congestion::UdpPacer;
-use crate::frame::encode_frame;
+use crate::rpc::SessionRpcServer;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
@@ -79,10 +79,10 @@ pub(crate) struct EngineRecord {
     task: Mutex<Option<JoinHandle<()>>>,
     stop: Mutex<Option<watch::Sender<bool>>>,
     // A new metadata identity is created for each actual engine start. The
-    // handle remains stable while the engine is running, and is discarded on
-    // stop together with the rest of the session state.
-    session: Mutex<Option<SessionMetadata>>,
-    session_sequence: Mutex<u64>,
+    // ConnectRPC listener shares this state and is stopped with the session.
+    session: Arc<Mutex<Option<SessionMetadata>>>,
+    rpc_server: Mutex<Option<SessionRpcServer>>,
+    rpc_port: AtomicI32,
 }
 
 impl EngineRecord {
@@ -186,8 +186,9 @@ impl EngineRecord {
             runtime: Mutex::new(None),
             task: Mutex::new(None),
             stop: Mutex::new(None),
-            session: Mutex::new(None),
-            session_sequence: Mutex::new(0),
+            session: Arc::new(Mutex::new(None)),
+            rpc_server: Mutex::new(None),
+            rpc_port: AtomicI32::new(-1),
         })
     }
 
@@ -207,7 +208,6 @@ impl EngineRecord {
 
         let peer_count = self.state.lock().peers.len();
         *self.session.lock() = Some(SessionMetadata::new(peer_count));
-        *self.session_sequence.lock() = 0;
 
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -215,7 +215,10 @@ impl EngineRecord {
             .build()
         {
             Ok(runtime) => runtime,
-            Err(_) => return false,
+            Err(_) => {
+                self.session.lock().take();
+                return false;
+            }
         };
         let (stop, receiver) = watch::channel(false);
         let (startup_tx, startup_rx) = oneshot::channel();
@@ -234,16 +237,32 @@ impl EngineRecord {
                 eprintln!("[awg-rust] failed to start tunnel engine: {error}");
                 let _ = runtime.block_on(task);
                 runtime.shutdown_timeout(Duration::from_secs(2));
+                self.session.lock().take();
                 return false;
             }
             Err(error) => {
                 eprintln!("[awg-rust] tunnel engine exited during startup: {error}");
                 let _ = runtime.block_on(task);
                 runtime.shutdown_timeout(Duration::from_secs(2));
+                self.session.lock().take();
                 return false;
             }
         }
 
+        let rpc_server = match runtime.block_on(SessionRpcServer::bind(Arc::clone(&self.session))) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("[awg-rust] failed to start the session RPC server: {error}");
+                let _ = stop.send(true);
+                let _ = runtime.block_on(task);
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                self.session.lock().take();
+                return false;
+            }
+        };
+        self.rpc_port
+            .store(i32::from(rpc_server.port()), Ordering::Release);
+        *self.rpc_server.lock() = Some(rpc_server);
         *self.stop.lock() = Some(stop);
         *self.task.lock() = Some(task);
         *self.runtime.lock() = Some(runtime);
@@ -257,14 +276,22 @@ impl EngineRecord {
             let _ = stop.send(true);
         }
 
+        let rpc_server = self.rpc_server.lock().take();
         let runtime = self.runtime.lock().take();
         let task = self.task.lock().take();
         if let Some(runtime) = runtime {
+            if let Some(rpc_server) = rpc_server {
+                runtime.block_on(rpc_server.shutdown());
+            }
             if let Some(task) = task {
                 let _ = runtime.block_on(task);
             }
             runtime.shutdown_timeout(Duration::from_secs(2));
         }
+
+        self.rpc_port.store(-1, Ordering::Release);
+        self.session.lock().take();
+        self.started.store(false, Ordering::Release);
     }
 
     pub(crate) fn socket_v4_fd(&self) -> RawFd {
@@ -283,32 +310,12 @@ impl EngineRecord {
             .unwrap_or(-1)
     }
 
-    fn session_id(&self) -> Option<String> {
-        let session = self.session.lock();
-        session
-            .as_ref()?
-            .uuid()
-            .ok()
-            .map(|id| id.to_string())
-    }
-
-    fn session_metadata(&self) -> Option<Vec<u8>> {
-        let session = self.session.lock();
-        session.as_ref().map(SessionMetadata::encode_protobuf)
-    }
-
-    fn session_frame(&self) -> Option<Vec<u8>> {
-        let session = self.session.lock();
-        let session = session.as_ref()?;
-        let id = session.uuid().ok()?;
-        let payload = session.encode_protobuf();
-        let sequence = {
-            let mut next = self.session_sequence.lock();
-            let current = *next;
-            *next = (*next).wrapping_add(1);
-            current
-        };
-        encode_frame(&payload, sequence, id).ok()
+    fn session_rpc_port(&self) -> i32 {
+        if self.started.load(Ordering::Acquire) {
+            self.rpc_port.load(Ordering::Acquire)
+        } else {
+            -1
+        }
     }
 
     pub(crate) fn stats_as_uapi(&self) -> String {
@@ -1032,16 +1039,8 @@ pub(crate) fn stats_as_uapi(handle: i32) -> Option<String> {
     find(handle).map(|engine| engine.stats_as_uapi())
 }
 
-pub(crate) fn session_id(handle: i32) -> Option<String> {
-    find(handle).and_then(|engine| engine.session_id())
-}
-
-pub(crate) fn session_metadata(handle: i32) -> Option<Vec<u8>> {
-    find(handle).and_then(|engine| engine.session_metadata())
-}
-
-pub(crate) fn session_frame(handle: i32) -> Option<Vec<u8>> {
-    find(handle).and_then(|engine| engine.session_frame())
+pub(crate) fn session_rpc_port(handle: i32) -> i32 {
+    find(handle).map_or(-1, |engine| engine.session_rpc_port())
 }
 
 fn find(handle: i32) -> Option<Arc<EngineRecord>> {
