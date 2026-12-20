@@ -2,8 +2,21 @@ import com.android.build.api.dsl.SettingsExtension
 
 pluginManagement {
     repositories {
+        // Avoid Maven Central throttling on shared GitHub Actions runners; keep plugin markers on the portal.
+        if (System.getenv("GITHUB_ACTIONS") == "true") {
+            google()
+            maven {
+                name = "MavenCentralGoogleMirror"
+                url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+                content {
+                    excludeModuleByRegex(".*", ".*\\.gradle\\.plugin")
+                }
+            }
+        }
         gradlePluginPortal()
-        google()
+        if (System.getenv("GITHUB_ACTIONS") != "true") {
+            google()
+        }
         mavenCentral()
     }
 }
@@ -13,6 +26,12 @@ dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         google()
+        if (System.getenv("GITHUB_ACTIONS") == "true") {
+            maven {
+                name = "MavenCentralGoogleMirror"
+                url = uri("https://maven-central.storage-download.googleapis.com/maven2/")
+            }
+        }
         mavenCentral()
     }
 }
