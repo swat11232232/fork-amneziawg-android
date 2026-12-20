@@ -3,7 +3,11 @@
 mod config;
 mod congestion;
 mod engine;
-mod frame;
 mod jni;
 mod key;
+mod rpc;
 mod session;
+
+pub mod proto {
+    connectrpc::include_generated!();
+}

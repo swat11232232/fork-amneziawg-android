@@ -20,6 +20,7 @@ import org.amnezia.awg.config.InetNetwork;
 import org.amnezia.awg.config.Peer;
 import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.crypto.KeyFormatException;
+import org.amnezia.awg.rpc.SessionRpcClient;
 import org.amnezia.awg.util.NonNullForAll;
 
 import java.net.InetAddress;
@@ -199,6 +200,20 @@ public final class RustBackend implements Backend {
 
         Log.e(TAG, "Failed to get last_handshake_time_sec");
         return -1;
+    }
+
+    /**
+     * Create a Connect-Kotlin client for the active userspace session, if one is running.
+     *
+     * @param tunnel The tunnel whose session metadata should be queried.
+     * @return A client for the loopback-only session service, or null if this tunnel is inactive.
+     */
+    @Nullable
+    public SessionRpcClient createSessionRpcClient(final Tunnel tunnel) {
+        if (tunnel != currentTunnel || currentTunnelHandle == -1)
+            return null;
+        final int port = awgGetSessionRpcPort(currentTunnelHandle);
+        return port > 0 && port <= 65535 ? new SessionRpcClient(port) : null;
     }
 
     /**

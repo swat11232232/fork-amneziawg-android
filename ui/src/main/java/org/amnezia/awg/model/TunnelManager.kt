@@ -17,9 +17,11 @@ import org.amnezia.awg.Application.Companion.getBackend
 import org.amnezia.awg.Application.Companion.getTunnelManager
 import org.amnezia.awg.BR
 import org.amnezia.awg.R
+import org.amnezia.awg.backend.RustBackend
 import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.StatusCallback
 import org.amnezia.awg.backend.Tunnel
+import org.amnezia.awg.rpc.SessionMetadata
 import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
 import org.amnezia.awg.util.ErrorMessages
@@ -51,6 +53,22 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     }
 
     suspend fun getTunnels(): ObservableSortedKeyedArrayList<String, ObservableTunnel> = tunnels.await()
+
+    /**
+     * Fetch the active userspace tunnel's session metadata over the local ConnectRPC service.
+     * Returns null when the tunnel is down or uses the kernel backend.
+     */
+    suspend fun getSessionMetadata(tunnel: ObservableTunnel): SessionMetadata? {
+        val backend = getBackend() as? RustBackend ?: return null
+        val client = backend.createSessionRpcClient(tunnel) ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                client.getSessionMetadata()
+            } finally {
+                client.close()
+            }
+        }
+    }
 
     suspend fun create(name: String, config: Config?): ObservableTunnel = withContext(Dispatchers.Main.immediate) {
         if (Tunnel.isNameInvalid(name))

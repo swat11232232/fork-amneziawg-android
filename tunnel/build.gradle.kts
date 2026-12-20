@@ -1,18 +1,50 @@
 @file:Suppress("UnstableApiUsage")
 
 import java.io.File
+import com.google.protobuf.gradle.*
+import org.gradle.api.file.SourceDirectorySet
+import org.gradle.api.plugins.ExtensionAware
 import org.gradle.api.tasks.Exec
 import org.gradle.api.tasks.testing.Test
 import org.gradle.api.tasks.testing.logging.TestLogEvent
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
     alias(libs.plugins.android.library)
+    alias(libs.plugins.kotlin.android)
+    alias(libs.plugins.protobuf)
 }
 
 val pkg: String = providers.gradleProperty("amneziawgPackageName").get()
+val protobufVersion = libs.versions.protobuf.get()
+val connectKotlinVersion = libs.versions.connectrpc.get()
 val rustJniLibs = layout.buildDirectory.dir("generated/rust-jniLibs")
 val hostRustLibraryName = System.mapLibraryName("awg_rust")
 val hostRustLibrary = file("rust/target/release/$hostRustLibraryName")
+
+protobuf {
+    protoc {
+        artifact = "com.google.protobuf:protoc:$protobufVersion"
+    }
+    plugins {
+        create("connect-kotlin") {
+            artifact = "com.connectrpc:protoc-gen-connect-kotlin:$connectKotlinVersion:jvm8@jar"
+        }
+    }
+    generateProtoTasks {
+        all().configureEach {
+            builtins {
+                id("java") {
+                    option("lite")
+                }
+            }
+            plugins {
+                create("connect-kotlin")
+            }
+        }
+    }
+}
 
 val buildRustAndroid by tasks.registering(Exec::class) {
     group = "build"
@@ -30,7 +62,8 @@ val buildRustAndroid by tasks.registering(Exec::class) {
     )
     inputs.files(
         fileTree("rust/src"),
-        fileTree("rust/proto"),
+        fileTree("../proto"),
+        file("rust/build.rs"),
         file("rust/Cargo.toml"),
         fileTree("rust/.cargo"),
         fileTree("rust") { include("Cargo.lock") }
@@ -51,7 +84,8 @@ val buildRustHostForTests by tasks.registering(Exec::class) {
     commandLine("cargo", "build", "--manifest-path", file("rust/Cargo.toml").absolutePath, "--release")
     inputs.files(
         fileTree("rust/src"),
-        fileTree("rust/proto"),
+        fileTree("../proto"),
+        file("rust/build.rs"),
         file("rust/Cargo.toml"),
         fileTree("rust/.cargo"),
         fileTree("rust") { include("Cargo.lock") }
@@ -70,7 +104,13 @@ tasks.withType<Test>().configureEach {
 val cmakeAndroidPackageName: String = providers.environmentVariable("ANDROID_PACKAGE_NAME").getOrElse(pkg)
 
 android {
+    defaultConfig {
+        consumerProguardFiles("consumer-rules.pro")
+    }
     sourceSets.getByName("main").jniLibs.srcDir(rustJniLibs)
+    val mainProtoSources = (sourceSets.getByName("main") as ExtensionAware)
+        .extensions.getByName("proto") as SourceDirectorySet
+    mainProtoSources.srcDir(rootProject.file("proto"))
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -118,9 +158,19 @@ tasks.named("preBuild").configure {
     dependsOn(buildRustAndroid)
 }
 
+tasks.withType<KotlinCompile>().configureEach {
+    compilerOptions.jvmTarget.set(JvmTarget.JVM_17)
+}
+
 dependencies {
     implementation(libs.androidx.annotation)
     implementation(libs.androidx.collection)
+    implementation(libs.connect.kotlin.google.javalite.ext)
+    implementation(libs.connect.kotlin.okhttp)
+    implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.okhttp)
+    implementation(libs.protobuf.javalite)
+    implementation(libs.protobuf.kotlin.lite)
     compileOnly(libs.jsr305)
     testImplementation(libs.junit)
 }

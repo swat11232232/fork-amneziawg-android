@@ -14,23 +14,8 @@ public final class RustNative {
 
     public static native String awgGetConfig(int handle);
 
-    /** Canonical UUIDv4 for the current tunnel session, or null before start. */
-    public static native String awgGetSessionId(int handle);
-
-    /** Protobuf session metadata for the current tunnel session. */
-    public static native byte[] awgGetSessionMetadata(int handle);
-
-    /** Protobuf metadata prefixed by the fixed AWGF frame header. */
-    public static native byte[] awgGetSessionFrame(int handle);
-
-    /** Convert a session JSON document to its canonical Protobuf payload. */
-    public static native byte[] awgMetadataFromJson(String json);
-
-    /** Convert a session XML document to its canonical Protobuf payload. */
-    public static native byte[] awgMetadataFromXml(String xml);
-
-    /** Decode and validate an AWGF frame, returning its Protobuf payload. */
-    public static native byte[] awgDecodeSessionFrame(byte[] frame);
+    /** Port of the active session's loopback-only ConnectRPC server, or -1 when stopped. */
+    public static native int awgGetSessionRpcPort(int handle);
 
     public static native int awgGetSocketV4(int handle);
 

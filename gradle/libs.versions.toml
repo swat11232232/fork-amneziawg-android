@@ -1,6 +1,10 @@
 [versions]
 agp = "8.13.0"
+connectrpc = "0.8.0"
 kotlin = "2.2.20"
+okhttp = "5.3.2"
+protobuf = "4.34.0"
+protobufGradle = "0.10.1"
 
 [libraries]
 androidx-activity-ktx = "androidx.activity:activity-ktx:1.8.2"
@@ -15,11 +19,16 @@ androidx-datastore-preferences = "androidx.datastore:datastore-preferences:1.0.0
 androidx-fragment-ktx = "androidx.fragment:fragment-ktx:1.6.2"
 androidx-lifecycle-runtime-ktx = "androidx.lifecycle:lifecycle-runtime-ktx:2.7.0"
 androidx-preference-ktx = "androidx.preference:preference-ktx:1.2.1"
+connect-kotlin-google-javalite-ext = { module = "com.connectrpc:connect-kotlin-google-javalite-ext", version.ref = "connectrpc" }
+connect-kotlin-okhttp = { module = "com.connectrpc:connect-kotlin-okhttp", version.ref = "connectrpc" }
 desugarJdkLibs = "com.android.tools:desugar_jdk_libs:2.0.4"
 google-material = "com.google.android.material:material:1.11.0"
 jsr305 = "com.google.code.findbugs:jsr305:3.0.2"
 junit = "junit:junit:4.13.2"
-kotlinx-coroutines-android = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3"
+kotlinx-coroutines-android = "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2"
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+protobuf-javalite = { module = "com.google.protobuf:protobuf-javalite", version.ref = "protobuf" }
+protobuf-kotlin-lite = { module = "com.google.protobuf:protobuf-kotlin-lite", version.ref = "protobuf" }
 zxing-android-embedded = "com.journeyapps:zxing-android-embedded:4.3.0"
 
 [plugins]
@@ -27,3 +36,4 @@ android-application = { id = "com.android.application", version.ref = "agp" }
 android-library = { id = "com.android.library", version.ref = "agp" }
 kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
 kotlin-kapt = { id = "org.jetbrains.kotlin.kapt", version.ref = "kotlin" }
+protobuf = { id = "com.google.protobuf", version.ref = "protobufGradle" }
