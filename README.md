@@ -1,5 +1,3 @@
-# Apk: [Downloads](https://github.com/swat11232232/fork-amneziawg-android/actions/runs/50600748580/artifacts/17355609078)
-
 # Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg)
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
