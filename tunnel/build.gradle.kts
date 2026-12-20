@@ -19,6 +19,15 @@ plugins {
 val pkg: String = providers.gradleProperty("amneziawgPackageName").get()
 val protobufVersion = libs.versions.protobuf.get()
 val connectKotlinVersion = libs.versions.connectrpc.get()
+// The generator is a platform-independent fat JAR; resolve it explicitly so
+// the Protobuf Gradle plugin doesn't append a native OS executable classifier.
+val connectKotlinGenerator = configurations.create("connectKotlinGenerator") {
+    isTransitive = false
+}
+dependencies.add(
+    connectKotlinGenerator.name,
+    "com.connectrpc:protoc-gen-connect-kotlin:$connectKotlinVersion",
+)
 val rustJniLibs = layout.buildDirectory.dir("generated/rust-jniLibs")
 val hostRustLibraryName = System.mapLibraryName("awg_rust")
 val hostRustLibrary = file("rust/target/release/$hostRustLibraryName")
@@ -29,11 +38,12 @@ protobuf {
     }
     plugins {
         create("connect-kotlin") {
-            artifact = "com.connectrpc:protoc-gen-connect-kotlin:$connectKotlinVersion"
+            path = connectKotlinGenerator.singleFile.absolutePath
         }
     }
     generateProtoTasks {
         all().configureEach {
+            inputs.files(connectKotlinGenerator)
             builtins {
                 id("java") {
                     option("lite")
