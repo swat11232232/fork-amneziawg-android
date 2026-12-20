@@ -165,15 +165,23 @@ jobs:
             raise SystemExit(0)
 
         lines = log_path.read_text(errors="replace").splitlines()
-        pattern = re.compile(
-            r"^FAILURE:|^\* What went wrong:|^Execution failed for task|"
-            r"^Could not |^Caused by:|^e: |^error:|^\* Exception is:|"
-            r"^BUILD FAILED|^> "
+        failure_index = next(
+            (index for index, line in enumerate(lines) if line.startswith("FAILURE:")),
+            None,
         )
-        diagnostics = [line.strip() for line in lines if pattern.search(line)]
-        if not diagnostics:
-            diagnostics = lines[-30:]
-        for line in diagnostics[-20:]:
+        if failure_index is not None:
+            # Keep the failure section contiguous: protoc/codegen errors don't
+            # always use a standard "error:" prefix, and generic Gradle task
+            # lines can otherwise crowd the useful cause out of annotations.
+            diagnostics = lines[failure_index:failure_index + 40]
+        else:
+            pattern = re.compile(
+                r"(?i)(error|exception|failed|could not|not found|protoc|stderr)"
+            )
+            diagnostics = [line.strip() for line in lines if pattern.search(line)][-40:]
+            if not diagnostics:
+                diagnostics = lines[-40:]
+        for line in diagnostics[:40]:
             message = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
             print(f"::error title=Android build diagnostic::{message}")
         PY
