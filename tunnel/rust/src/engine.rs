@@ -1,5 +1,6 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
 use crate::congestion::UdpPacer;
+use crate::mux::{FlowMultiplexer, FlowSpec, MuxLimits, Priority, inspect_ip_packet};
 use crate::rpc::SessionRpcServer;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{Notify, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use zeroize::Zeroize;
@@ -37,6 +38,8 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+// Multiplexer maintenance cadence for retiring idle inner-flow streams.
+const MUX_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(500);
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -55,17 +58,6 @@ struct EngineState {
     local_public_key: PublicKey,
     amnezia: Amnezia3Config,
     rate_limiter: Arc<RateLimiter>,
-}
-
-struct NetworkPacket {
-    bytes: Bytes,
-    endpoint: SocketAddr,
-}
-
-#[derive(Default)]
-struct PacketActions {
-    network: Vec<NetworkPacket>,
-    tunnel: Vec<Bytes>,
 }
 
 pub(crate) struct EngineRecord {
@@ -435,7 +427,6 @@ fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
 struct SocketSet {
     v4: Arc<UdpSocket>,
     v6: Option<Arc<UdpSocket>>,
-    amnezia: Amnezia3Config,
     pacer: Arc<UdpPacer>,
 }
 
@@ -447,6 +438,90 @@ impl SocketSet {
             self.v6.as_ref().map(Arc::clone)
         }
     }
+}
+
+/// HTTP/3-inspired flow multiplexer shared between producers (TUN reader,
+/// network decapsulators, timers) and the single mux sender task.
+///
+/// Producers only push into bounded per-stream queues under a short mutex
+/// critical section and never `.await` on socket sends or pacing, so a bulk
+/// flow's backlog or pacing delay cannot stall TUN reads, handshake timers or
+/// incoming packet processing. Lock order is always `state` before `inner`;
+/// the sender never locks `state` at all.
+struct EgressMux {
+    inner: Mutex<FlowMultiplexer>,
+    notify: Notify,
+}
+
+impl EgressMux {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FlowMultiplexer::new(MuxLimits::default())),
+            notify: Notify::new(),
+        }
+    }
+
+    fn push_control_batch(&self, endpoint: SocketAddr, datagrams: Vec<Vec<u8>>) {
+        if datagrams.is_empty() {
+            return;
+        }
+        {
+            let mut mux = self.inner.lock();
+            mux.push_control(endpoint, datagrams);
+        }
+        self.notify.notify_one();
+    }
+
+    fn push_flow_datagram(
+        &self,
+        spec: FlowSpec,
+        endpoint: SocketAddr,
+        bytes: Vec<u8>,
+        closing: bool,
+    ) {
+        {
+            let mut mux = self.inner.lock();
+            let _ = mux.push_data(spec, endpoint, bytes, closing, Instant::now());
+        }
+        self.notify.notify_one();
+    }
+
+    fn push_flow_batch(
+        &self,
+        spec: FlowSpec,
+        endpoint: SocketAddr,
+        datagrams: Vec<Vec<u8>>,
+    ) {
+        if datagrams.is_empty() {
+            return;
+        }
+        {
+            let now = Instant::now();
+            let mut mux = self.inner.lock();
+            for bytes in datagrams {
+                let _ = mux.push_data(spec, endpoint, bytes, false, now);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    fn tick(&self, now: Instant) {
+        self.inner.lock().tick(now);
+    }
+
+    fn begin_drain(&self) {
+        self.inner.lock().begin_drain();
+    }
+}
+
+fn drain_flow_spec(peer_index: usize) -> FlowSpec {
+    FlowSpec::fallback(
+        peer_index,
+        Priority {
+            urgency: 3,
+            incremental: true,
+        },
+    )
 }
 
 async fn run_engine(
@@ -486,32 +561,31 @@ async fn run_engine(
         }
     };
 
-    let amnezia = state.lock().amnezia.clone();
     let sockets = SocketSet {
         v4: udp4,
         v6: udp6,
-        amnezia,
         pacer: Arc::new(UdpPacer::new()),
     };
+    let egress_mux = Arc::new(EgressMux::new());
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
-    let initial_packets = drain_initial_packets(&state);
-    send_network_packets(&sockets, initial_packets).await;
+    drain_initial_packets(&state, &egress_mux);
 
     let mut tasks = JoinSet::new();
+    tasks.spawn(mux_sender(sockets.clone(), Arc::clone(&egress_mux)));
     tasks.spawn(tun_to_network(
         Arc::clone(&tun),
         Arc::clone(&state),
-        sockets.clone(),
+        Arc::clone(&egress_mux),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     tasks.spawn(network_to_tun(
         Arc::clone(&sockets.v4),
-        sockets.clone(),
         Arc::clone(&tun),
         Arc::clone(&state),
+        Arc::clone(&egress_mux),
         Arc::clone(&tun_write_lock),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
@@ -519,9 +593,9 @@ async fn run_engine(
     if let Some(udp6) = sockets.v6.as_ref() {
         tasks.spawn(network_to_tun(
             Arc::clone(udp6),
-            sockets.clone(),
             Arc::clone(&tun),
             Arc::clone(&state),
+            Arc::clone(&egress_mux),
             Arc::clone(&tun_write_lock),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
@@ -529,7 +603,8 @@ async fn run_engine(
     }
     tasks.spawn(tunnel_timers(
         Arc::clone(&state),
-        sockets.clone(),
+        sockets,
+        Arc::clone(&egress_mux),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
 
@@ -553,6 +628,7 @@ async fn run_engine(
         }
     }
 
+    egress_mux.begin_drain();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
@@ -560,7 +636,7 @@ async fn run_engine(
 async fn tun_to_network(
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
-    sockets: SocketSet,
+    egress_mux: Arc<EgressMux>,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
@@ -573,16 +649,18 @@ async fn tun_to_network(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-        send_network_packets(&sockets, packets).await;
+        // Non-blocking handoff into per-flow stream queues. Pacing and socket
+        // writes run in mux_sender, so one flow's backlog never stops TUN reads
+        // of other flows (RFC 9114 stream independence adapted to UDP egress).
+        encapsulate_packet(&state, &egress_mux, &input[..read], &mut output[..]);
     }
 }
 
 async fn network_to_tun(
     socket: Arc<UdpSocket>,
-    sockets: SocketSet,
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
+    egress_mux: Arc<EgressMux>,
     tun_write_lock: Arc<AsyncMutex<()>>,
     mut input: BytesMut,
     mut output: BytesMut,
@@ -592,11 +670,18 @@ async fn network_to_tun(
 
     loop {
         let (read, source) = socket.recv_from(&mut input[..]).await?;
-        let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
+        let tunnel_packets = decapsulate_packet(
+            &state,
+            &egress_mux,
+            source,
+            &input[..read],
+            &mut output[..],
+        );
 
-        send_network_packets(&sockets, actions.network).await;
-
-        for packet in actions.tunnel {
+        // Decrypted IP packets go straight to TUN in arrival order (inbound
+        // buffering here would only add latency). Outbound replies were queued
+        // into the multiplexer synchronously inside decapsulate_packet.
+        for packet in tunnel_packets {
             write_tun_packet(&tun, &tun_write_lock, &packet).await?;
         }
     }
@@ -605,6 +690,7 @@ async fn network_to_tun(
 async fn tunnel_timers(
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
+    egress_mux: Arc<EgressMux>,
     mut output: BytesMut,
 ) -> io::Result<()> {
     output.resize(MAX_PACKET_SIZE, 0);
@@ -614,8 +700,59 @@ async fn tunnel_timers(
     loop {
         interval.tick().await;
         sockets.pacer.tick(Instant::now());
-        let packets = update_timers(&state, &sockets, &mut output[..]);
-        send_network_packets(&sockets, packets).await;
+        update_timers(&state, &sockets, &egress_mux, &mut output[..]);
+    }
+}
+
+/// The single consumer that pulls datagrams out of the multiplexer in mux order
+/// and sends them to the unchanged protected UDP sockets. Keeping one sender
+/// task guarantees packets leave in the scheduler's order (so per-flow FIFO and
+/// stream priorities hold on the wire).
+///
+/// Data datagrams are paced here (never on producers); control-stream
+/// datagrams bypass pacing so handshakes, cookie replies and AmneziaWG
+/// pre-handshake bursts never sit behind bulk pacing debt.
+async fn mux_sender(sockets: SocketSet, egress_mux: Arc<EgressMux>) -> io::Result<()> {
+    let mut last_maintenance = Instant::now();
+    loop {
+        let next = {
+            let now = Instant::now();
+            if now.saturating_duration_since(last_maintenance) >= MUX_MAINTENANCE_INTERVAL {
+                egress_mux.tick(now);
+                last_maintenance = now;
+            }
+            egress_mux.inner.lock().pop_next(now)
+        };
+
+        let Some(packet) = next else {
+            tokio::select! {
+                _ = egress_mux.notify.notified() => {}
+                _ = time::sleep(MUX_MAINTENANCE_INTERVAL) => {
+                    egress_mux.tick(Instant::now());
+                }
+            }
+            continue;
+        };
+
+        if !packet.is_control() {
+            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
+        }
+
+        let Some(socket) = sockets.for_address(packet.endpoint) else {
+            continue;
+        };
+
+        match socket.send_to(&packet.bytes, packet.endpoint).await {
+            Ok(written) if written == packet.bytes.len() => {}
+            Ok(_) => {
+                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
+                sockets.pacer.on_send_error(packet.endpoint);
+            }
+            Err(error) => {
+                eprintln!("[awg-rust] UDP send failed: {error}");
+                sockets.pacer.on_send_error(packet.endpoint);
+            }
+        }
     }
 }
 
@@ -680,44 +817,88 @@ async fn write_tun_packet(
     }
 }
 
-fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
+fn encapsulate_packet(
+    state: &Arc<Mutex<EngineState>>,
+    egress_mux: &EgressMux,
+    packet: &[u8],
+    output: &mut [u8],
+) {
     let Some(destination) = Tunn::dst_address(packet) else {
-        return Vec::new();
+        return;
     };
+
+    // Inner 5-tuple must be read before encryption hides it from the mux.
+    let flow_info = inspect_ip_packet(packet);
 
     let mut state = state.lock();
     let Some(peer_index) = select_route(&state.routes, destination) else {
-        return Vec::new();
+        return;
     };
     let peer = &mut state.peers[peer_index];
-    let endpoint = peer.endpoint;
     match peer.tunnel.encapsulate(packet, output) {
-        TunnResult::WriteToNetwork(packet) => {
-            let packet = Bytes::copy_from_slice(packet);
+        TunnResult::WriteToNetwork(wire) => {
+            let wire = wire.to_vec();
             let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            network_packets(endpoint, queued)
+            let Some(endpoint) = peer.endpoint else {
+                return;
+            };
+
+            if !queued.is_empty() {
+                // format_handshake_initiation queued I-packets and junk for
+                // this initiation. Push them plus the init together on the
+                // reserved control stream so they travel as one ordered burst
+                // ahead of all data streams (awgtun send atomicity contract).
+                queued.push(wire);
+                egress_mux.push_control_batch(endpoint, queued);
+            } else if is_control_datagram(&peer.amnezia, &wire) {
+                // Handshake initiation with Jc=0 and no I1-I5 chains.
+                egress_mux.push_control_batch(endpoint, vec![wire]);
+            } else {
+                // Established-session transport datagram of inner flow packet.
+                let (spec, closing) = match &flow_info {
+                    Some(info) => (FlowSpec::inner(peer_index, info.key), info.closing),
+                    None => (drain_flow_spec(peer_index), false),
+                };
+                egress_mux.push_flow_datagram(spec, endpoint, wire, closing);
+            }
         }
-        _ => Vec::new(),
+        // TunnResult::Done here means awgtun buffered an inner packet in its
+        // pre-session packet_queue while a handshake is in progress (or a
+        // control packet is already being retried); keep awgtun semantics and
+        // drain it on handshake completion as before.
+        _ => {}
     }
+}
+
+fn is_control_datagram(config: &Amnezia3Config, datagram: &[u8]) -> bool {
+    PacketClassifier::from_config(config)
+        .classify(datagram)
+        .is_some_and(|classified| {
+            matches!(
+                classified.msg_size,
+                Some(HANDSHAKE_INIT_SIZE)
+                    | Some(HANDSHAKE_RESPONSE_SIZE)
+                    | Some(COOKIE_REPLY_SIZE)
+            )
+        })
 }
 
 fn decapsulate_packet(
     state: &Arc<Mutex<EngineState>>,
+    egress_mux: &EgressMux,
     source: SocketAddr,
     packet: &[u8],
     output: &mut [u8],
-) -> PacketActions {
+) -> Vec<Bytes> {
     let mut state = state.lock();
-    let mut actions = PacketActions::default();
     if packet.is_empty() {
         // awgtun treats an empty slice as a request to drain its outgoing queue,
         // not as an incoming UDP datagram. Ignore empty network datagrams here.
-        return actions;
+        return Vec::new();
     }
 
     let Some((is_transport_packet, message)) = normalize_incoming_packet(packet, &state.amnezia) else {
-        return actions;
+        return Vec::new();
     };
 
     // Match the upstream device's ordering: authenticate MAC1 and enforce the
@@ -739,10 +920,10 @@ fn decapsulate_packet(
             // that the sender is an authenticated peer and must never roam.
             let padding = usize::from(state.amnezia.paddings.s3);
             let Some(end) = padding.checked_add(cookie_reply.len()) else {
-                return actions;
+                return Vec::new();
             };
             if end > output.len() {
-                return actions;
+                return Vec::new();
             }
             if padding > 0 {
                 FastRandom.fill_bytes(&mut output[..padding]);
@@ -752,13 +933,10 @@ fn decapsulate_packet(
                 let (prefix, encoded) = output[..end].split_at_mut(padding);
                 header_protection.apply(prefix, encoded);
             }
-            actions.network = network_packets(
-                Some(source),
-                vec![Bytes::copy_from_slice(&output[..end])],
-            );
-            return actions;
+            egress_mux.push_control_batch(source, vec![output[..end].to_vec()]);
+            return Vec::new();
         }
-        Err(_) => return actions,
+        Err(_) => return Vec::new(),
     };
 
     let Some(peer_index) = select_peer_index(
@@ -768,11 +946,12 @@ fn decapsulate_packet(
         &state.peer_index_by_tunnel_index,
         parsed,
     ) else {
-        return actions;
+        return Vec::new();
     };
 
     let peer = &mut state.peers[peer_index];
-    let mut network_from_result = Vec::new();
+    let mut control_out = Vec::new();
+    let mut drain_data = Vec::new();
     let mut tunnel_packets = Vec::new();
     let mut result = peer.tunnel.decapsulate(Some(source.ip()), packet, output);
     let mut first_result = true;
@@ -795,9 +974,15 @@ fn decapsulate_packet(
             TunnResult::WriteToNetwork(bytes) => {
                 accepted = true;
                 authenticated |= network_packet_authenticates_peer(bytes, &peer.amnezia);
-                let response = Bytes::copy_from_slice(bytes);
-                network_from_result.extend(drain_peer_queue(&mut peer.tunnel));
-                network_from_result.push(response);
+                let response = bytes.to_vec();
+                // Keep awgtun's order: queued pre-handshake datagrams first,
+                // then this response, and only then subsequent queue drains.
+                control_out.extend(drain_peer_queue(&mut peer.tunnel));
+                if is_control_datagram(&peer.amnezia, &response) {
+                    control_out.push(response);
+                } else {
+                    drain_data.push(response);
+                }
                 result = peer.tunnel.decapsulate(None, &[], output);
                 first_result = false;
             }
@@ -821,16 +1006,24 @@ fn decapsulate_packet(
     }
 
     if !accepted {
-        return actions;
+        return Vec::new();
     }
 
     if authenticated && peer.endpoint != Some(source) {
         peer.tunnel.reset_udp_window();
         peer.endpoint = Some(source);
     }
-    actions.network = network_packets(Some(source), network_from_result);
-    actions.tunnel = tunnel_packets;
-    actions
+    if !control_out.is_empty() {
+        egress_mux.push_control_batch(source, control_out);
+    }
+    if !drain_data.is_empty() {
+        // Non-control transport datagrams produced while draining awgtun's
+        // pre-session queue (e.g. after a handshake response): schedule them
+        // on a per-peer data stream so network_to_tun is not blocked pacing
+        // up to 256 queued datagrams before reading UDP again.
+        egress_mux.push_flow_batch(drain_flow_spec(peer_index), source, drain_data);
+    }
+    tunnel_packets
 }
 
 fn normalize_incoming_packet(
@@ -901,11 +1094,11 @@ fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> 
 fn update_timers(
     state: &Arc<Mutex<EngineState>>,
     sockets: &SocketSet,
+    egress_mux: &EgressMux,
     output: &mut [u8],
-) -> Vec<NetworkPacket> {
+) {
     let mut state = state.lock();
     state.rate_limiter.reset_count();
-    let mut packets = Vec::new();
     let now = Instant::now();
 
     for peer in &mut state.peers {
@@ -920,78 +1113,35 @@ fn update_timers(
                 .observe_peer(endpoint, rx_bytes, loss, rtt, now);
         }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
-            let packet = Bytes::copy_from_slice(packet);
+            let packet = packet.to_vec();
             let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            packets.extend(network_packets(endpoint, queued));
+            if let Some(endpoint) = endpoint {
+                // update_timers emits only handshake initiations (plus their
+                // queued I-packets/junk) or keepalives: protocol maintenance
+                // belongs on the reserved control stream, unpaced, in order.
+                queued.push(packet);
+                egress_mux.push_control_batch(endpoint, queued);
+            }
         }
     }
-
-    packets
 }
 
-fn drain_initial_packets(state: &Arc<Mutex<EngineState>>) -> Vec<NetworkPacket> {
+fn drain_initial_packets(state: &Arc<Mutex<EngineState>>, egress_mux: &EgressMux) {
     let mut state = state.lock();
-    let mut packets = Vec::new();
     for peer in &mut state.peers {
-        packets.extend(network_packets(peer.endpoint, drain_peer_queue(&mut peer.tunnel)));
+        let queued = drain_peer_queue(&mut peer.tunnel);
+        if let Some(endpoint) = peer.endpoint {
+            egress_mux.push_control_batch(endpoint, queued);
+        }
     }
-    packets
 }
 
-fn drain_peer_queue(tunnel: &mut Tunn) -> Vec<Bytes> {
+fn drain_peer_queue(tunnel: &mut Tunn) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     while let Some(packet) = tunnel.poll_outgoing_packet() {
-        packets.push(Bytes::from(packet));
+        packets.push(packet);
     }
     packets
-}
-
-fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<NetworkPacket> {
-    let Some(endpoint) = endpoint else {
-        return Vec::new();
-    };
-    packets
-        .into_iter()
-        .map(|bytes| NetworkPacket { bytes, endpoint })
-        .collect()
-}
-
-async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    for packet in packets {
-        let Some(socket) = sockets.for_address(packet.endpoint) else {
-            continue;
-        };
-
-        // Handshake and cookie control traffic must not sit behind a large
-        // backlog of paced data packets. Classification is local only; the
-        // bytes sent on the wire are unchanged.
-        let is_control = PacketClassifier::from_config(&sockets.amnezia)
-            .classify(&packet.bytes)
-            .is_some_and(|classified| {
-                matches!(
-                    classified.msg_size,
-                    Some(HANDSHAKE_INIT_SIZE)
-                        | Some(HANDSHAKE_RESPONSE_SIZE)
-                        | Some(COOKIE_REPLY_SIZE)
-                )
-            });
-        if !is_control {
-            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
-        }
-
-        match socket.send_to(&packet.bytes, packet.endpoint).await {
-            Ok(written) if written == packet.bytes.len() => {}
-            Ok(_) => {
-                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-                sockets.pacer.on_send_error(packet.endpoint);
-            }
-            Err(error) => {
-                eprintln!("[awg-rust] UDP send failed: {error}");
-                sockets.pacer.on_send_error(packet.endpoint);
-            }
-        }
-    }
 }
 
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
@@ -1255,10 +1405,96 @@ mod tests {
 
         let attacker_source = "198.51.100.77:40000".parse().unwrap();
         let mut output = vec![0; 512];
-        let actions = decapsulate_packet(&state, attacker_source, &cookie, &mut output);
+        let egress_mux = EgressMux::new();
+        let tunnel_packets = decapsulate_packet(
+            &state,
+            &egress_mux,
+            attacker_source,
+            &cookie,
+            &mut output,
+        );
         assert_eq!(state.lock().peers[0].endpoint, Some(old_endpoint));
-        assert!(actions.network.is_empty());
-        assert!(actions.tunnel.is_empty());
+        assert!(tunnel_packets.is_empty());
+        assert!(egress_mux.inner.lock().pop_next(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn handshake_junk_stays_ahead_of_init_on_mux_control_stream() {
+        use awgtun::amnezia::JunkConfig;
+
+        let local_private = StaticSecret::random();
+        let local_public = PublicKey::from(&local_private);
+        let peer_private = StaticSecret::random();
+        let peer_public = PublicKey::from(&peer_private);
+        let rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
+
+        let mut config = Amnezia3Config::default();
+        config.junk = JunkConfig::new(3, 64, 128).unwrap();
+        let endpoint: SocketAddr = "203.0.113.10:51820".parse().unwrap();
+        let tunnel = Tunn::new_with_amnezia3(
+            local_private.clone(),
+            peer_public.clone(),
+            None,
+            None,
+            42,
+            Some(Arc::clone(&rate_limiter)),
+            config.clone(),
+        )
+        .unwrap();
+        let peer = PeerRuntime {
+            public_key: *peer_public.as_bytes(),
+            endpoint: Some(endpoint),
+            allowed_ips: vec![IpPrefix::parse("0.0.0.0/0").unwrap()],
+            amnezia: config.clone(),
+            tunnel,
+        };
+        let state = Arc::new(Mutex::new(EngineState {
+            peers: vec![peer],
+            routes: vec![Route {
+                peer_index: 0,
+                prefix: IpPrefix::parse("0.0.0.0/0").unwrap(),
+            }],
+            peer_index_by_key: HashMap::from([(*peer_public.as_bytes(), 0)]),
+            peer_index_by_tunnel_index: HashMap::from([(42, 0)]),
+            local_private_key: local_private,
+            local_public_key: local_public,
+            amnezia: config.clone(),
+            rate_limiter,
+        }));
+
+        // Inner IPv4 TCP SYN from 10.0.0.2:40000 to 198.51.100.10:443.
+        let mut inner = vec![0u8; 40];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&40u16.to_be_bytes());
+        inner[8] = 64;
+        inner[9] = 6;
+        inner[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        inner[16..20].copy_from_slice(&[198, 51, 100, 10]);
+        inner[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        inner[22..24].copy_from_slice(&443u16.to_be_bytes());
+        inner[32] = 5 << 4;
+        inner[33] = 0x02;
+
+        let egress_mux = EgressMux::new();
+        let mut output = vec![0u8; MAX_PACKET_SIZE];
+        encapsulate_packet(&state, &egress_mux, &inner, &mut output);
+
+        let mut mux = egress_mux.inner.lock();
+        let now = Instant::now();
+        for index in 0..3 {
+            let pkt = mux.pop_next(now).expect("three junk packets on control");
+            assert!(pkt.is_control(), "junk {index} must use control stream");
+            assert_eq!(pkt.endpoint, endpoint);
+            assert!((64..128).contains(&pkt.bytes.len()), "junk size in [jmin, jmax)");
+        }
+        let init = mux.pop_next(now).expect("handshake init after junk");
+        assert!(init.is_control());
+        assert_eq!(init.endpoint, endpoint);
+        assert!(
+            is_control_datagram(&config, &init.bytes),
+            "fourth control datagram must be the handshake initiation"
+        );
+        assert!(mux.pop_next(now).is_none());
     }
 
     #[test]
