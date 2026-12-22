@@ -5,7 +5,6 @@ mod congestion;
 mod engine;
 mod jni;
 mod key;
-mod mux;
 mod rpc;
 mod session;
 
