@@ -571,9 +571,7 @@ impl FlowMultiplexer {
     ) -> EnqueueResult {
         let key = (spec.peer_index, spec.flow);
         if let Some(&id) = self.by_flow.get(&key) {
-            if self.streams.contains_key(&id) {
-                return self.admit_to_stream(id, endpoint, bytes, closing, now);
-            }
+            return self.admit_to_stream(id, endpoint, bytes, closing, now);
         }
 
         // GOAWAY analog: existing streams continue; brand-new streams refused.
@@ -619,34 +617,19 @@ impl FlowMultiplexer {
         now: Instant,
     ) -> EnqueueResult {
         let len = bytes.len();
-        // Look up capacity without holding the stream borrow over self fields.
-        let (stream_packets, stream_queued_bytes, window_bytes) = {
-            let Some(stream) = self.streams.get_mut(&id) else {
-                return EnqueueResult::StreamLimit;
-            };
-            // Flow is actively producing, so its idle clock resets even when
-            // its own excess packet is refused at admission.
-            stream.last_active = now;
-            if closing {
-                stream.closing = true;
-            }
-            (
-                stream.queue.len(),
-                stream.queued_bytes,
-                stream.window_bytes.max(len),
-            )
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return EnqueueResult::StreamLimit;
         };
-
-        // Per-stream window: an empty stream always accepts one datagram so a
-        // packet larger than `window_bytes` can never permanently self-block.
+        // A producer refreshes the idle clock even when admission is refused.
+        stream.last_active = now;
+        stream.closing |= closing;
+        let stream_packets = stream.queue.len();
         if stream_packets > 0
             && (stream_packets >= self.limits.stream_window_packets
-                || stream_queued_bytes.saturating_add(len) > window_bytes)
+                || stream.queued_bytes.saturating_add(len) > stream.window_bytes.max(len))
         {
             return EnqueueResult::StreamWindowFull;
         }
-
-        // Connection data window (never applied to the control stream).
         if self.data_packets > 0
             && (self.data_packets >= self.limits.connection_window_packets
                 || self.data_bytes.saturating_add(len) > self.limits.connection_window_bytes)
@@ -654,29 +637,22 @@ impl FlowMultiplexer {
             return EnqueueResult::ConnectionWindowFull;
         }
 
-        if let Some(stream) = self.streams.get_mut(&id) {
-            stream.queued_bytes = stream.queued_bytes.saturating_add(len);
-            stream.queue.push_back(PendingDatagram { endpoint, bytes });
-        }
+        let was_empty = stream.queue.is_empty();
+        let priority = stream.priority;
+        stream.queued_bytes = stream.queued_bytes.saturating_add(len);
+        stream.queue.push_back(PendingDatagram { endpoint, bytes });
         self.data_bytes = self.data_bytes.saturating_add(len);
         self.data_packets = self.data_packets.saturating_add(1);
-        self.insert_ready(id);
+        // A ready stream is already in the tree; avoid repeated tree inserts
+        // and stream-map lookups for every packet of a backlogged flow.
+        if was_empty {
+            if priority.incremental {
+                self.incr_ready[priority.level()].insert(id);
+            } else {
+                self.non_incr_ready[priority.level()].insert(id);
+            }
+        }
         EnqueueResult::Queued(id)
-    }
-
-    fn insert_ready(&mut self, id: StreamId) {
-        let Some(stream) = self.streams.get(&id) else {
-            return;
-        };
-        if stream.queue.is_empty() {
-            return;
-        }
-        let level = stream.priority.level();
-        if stream.priority.incremental {
-            self.incr_ready[level].insert(id);
-        } else {
-            self.non_incr_ready[level].insert(id);
-        }
     }
 
     fn remove_ready(&mut self, id: StreamId, level: usize) {
@@ -764,12 +740,9 @@ impl FlowMultiplexer {
         self.data_bytes = self.data_bytes.saturating_sub(len);
         self.data_packets = self.data_packets.saturating_sub(1);
 
-        self.remove_ready(pick.stream_id, stream_level);
-        if stream_level != level {
-            self.remove_ready(pick.stream_id, level);
-        }
-        if still_nonempty {
-            self.insert_ready(pick.stream_id);
+        // Membership remains unchanged while a stream has queued packets.
+        if !still_nonempty {
+            self.remove_ready(pick.stream_id, stream_level);
         }
 
         Some(MuxDatagram {

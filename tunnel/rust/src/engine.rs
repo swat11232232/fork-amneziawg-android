@@ -570,7 +570,7 @@ async fn run_engine(
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
-    drain_initial_packets(&state, &egress_mux);
+    prewarm_handshakes(&state, &egress_mux);
 
     let mut tasks = JoinSet::new();
     tasks.spawn(mux_sender(sockets.clone(), Arc::clone(&egress_mux)));
@@ -1126,13 +1126,25 @@ fn update_timers(
     }
 }
 
-fn drain_initial_packets(state: &Arc<Mutex<EngineState>>, egress_mux: &EgressMux) {
+/// Initiate sessions only after Android has protected and handed off the UDP
+/// sockets. This overlaps the mandatory handshake RTT with application startup;
+/// it does not send early data or change the WireGuard protocol.
+fn prewarm_handshakes(state: &Arc<Mutex<EngineState>>, egress_mux: &EgressMux) {
     let mut state = state.lock();
+    let mut output = vec![0u8; MAX_PACKET_SIZE];
     for peer in &mut state.peers {
-        let queued = drain_peer_queue(&mut peer.tunnel);
-        if let Some(endpoint) = peer.endpoint {
-            egress_mux.push_control_batch(endpoint, queued);
+        let Some(endpoint) = peer.endpoint else {
+            continue;
+        };
+        let initiation = match peer.tunnel.format_handshake_initiation(&mut output, false) {
+            TunnResult::WriteToNetwork(packet) => Some(packet.to_vec()),
+            _ => None,
+        };
+        let mut queued = drain_peer_queue(&mut peer.tunnel);
+        if let Some(initiation) = initiation {
+            queued.push(initiation);
         }
+        egress_mux.push_control_batch(endpoint, queued);
     }
 }
 
@@ -1495,6 +1507,93 @@ mod tests {
             "fourth control datagram must be the handshake initiation"
         );
         assert!(mux.pop_next(now).is_none());
+    }
+
+    #[test]
+    fn startup_prewarm_orders_junk_before_handshake_without_tun_data() {
+        use awgtun::amnezia::JunkConfig;
+
+        let local_private = StaticSecret::random();
+        let local_public = PublicKey::from(&local_private);
+        let peer_private = StaticSecret::random();
+        let peer_public = PublicKey::from(&peer_private);
+        let rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
+
+        let mut config = Amnezia3Config::default();
+        config.junk = JunkConfig::new(3, 64, 128).unwrap();
+        let endpoint: SocketAddr = "203.0.113.10:51820".parse().unwrap();
+        let tunnel = Tunn::new_with_amnezia3(
+            local_private.clone(),
+            peer_public.clone(),
+            None,
+            None,
+            42,
+            Some(Arc::clone(&rate_limiter)),
+            config.clone(),
+        )
+        .unwrap();
+        let peer = PeerRuntime {
+            public_key: *peer_public.as_bytes(),
+            endpoint: Some(endpoint),
+            allowed_ips: vec![IpPrefix::parse("0.0.0.0/0").unwrap()],
+            amnezia: config.clone(),
+            tunnel,
+        };
+        let state = Arc::new(Mutex::new(EngineState {
+            peers: vec![peer],
+            routes: vec![Route {
+                peer_index: 0,
+                prefix: IpPrefix::parse("0.0.0.0/0").unwrap(),
+            }],
+            peer_index_by_key: HashMap::from([(*peer_public.as_bytes(), 0)]),
+            peer_index_by_tunnel_index: HashMap::from([(42, 0)]),
+            local_private_key: local_private,
+            local_public_key: local_public,
+            amnezia: config.clone(),
+            rate_limiter,
+        }));
+
+        let egress_mux = EgressMux::new();
+        prewarm_handshakes(&state, &egress_mux);
+
+        let mut mux = egress_mux.inner.lock();
+        let now = Instant::now();
+        for index in 0..3 {
+            let pkt = mux.pop_next(now).expect("three junk packets on control");
+            assert!(pkt.is_control(), "junk {index} must use control stream");
+            assert_eq!(pkt.endpoint, endpoint);
+            assert!((64..128).contains(&pkt.bytes.len()), "junk size in [jmin, jmax)");
+        }
+        let init = mux.pop_next(now).expect("handshake init after junk");
+        assert!(init.is_control());
+        assert_eq!(init.endpoint, endpoint);
+        assert!(
+            is_control_datagram(&config, &init.bytes),
+            "fourth control datagram must be the handshake initiation"
+        );
+        assert!(mux.pop_next(now).is_none());
+        drop(mux);
+
+        // A stock peer can complete the ordinary handshake that was initiated
+        // before any TUN packet. No early-data extension is involved.
+        let mut server = Tunn::new_with_amnezia3(
+            peer_private,
+            state.lock().local_public_key.clone(),
+            None,
+            None,
+            43,
+            None,
+            config,
+        )
+        .unwrap();
+        let mut server_output = vec![0u8; MAX_PACKET_SIZE];
+        let response = match server.decapsulate(Some(endpoint.ip()), &init.bytes, &mut server_output) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("expected handshake response, got {:?}", other),
+        };
+        let mut client_output = vec![0u8; MAX_PACKET_SIZE];
+        decapsulate_packet(&state, &egress_mux, endpoint, &response, &mut client_output);
+        assert!(state.lock().peers[0].tunnel.time_since_last_handshake().is_some());
     }
 
     #[test]
