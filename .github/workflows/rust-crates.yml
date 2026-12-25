@@ -1,0 +1,28 @@
+name: Rust crate smoke tests
+
+on:
+  push:
+    paths:
+      - "tunnel/rust/Cargo.toml"
+      - "tunnel/rust/src/**"
+      - ".github/workflows/rust-crates.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: "lz4_flex / rustix / etherparse"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test requested crates
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path tunnel/rust/Cargo.toml --lib requested_crates_tests -- --nocapture

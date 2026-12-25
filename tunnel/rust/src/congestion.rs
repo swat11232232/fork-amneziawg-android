@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-const INITIAL_BANDWIDTH_BPS: u64 = 10_000_000;
+const INITIAL_BANDWIDTH_BPS: u64 = 20_000_000;
 const MIN_BANDWIDTH_BPS: u64 = 1_000_000;
 const MAX_BANDWIDTH_BPS: u64 = 1_000_000_000;
 const INITIAL_CWND_BYTES: u64 = 128 * 1024;
@@ -15,7 +15,14 @@ const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
 const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const QUEUEING_RTT_MARGIN: Duration = Duration::from_millis(10);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const PROBE_GAINS: [f64; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+
+// Use a faster BBR-style exponential startup than the previous 2.0 gain.
+// The cwnd gain is slightly higher so its derived rate cap does not cancel
+// the more aggressive pacing gain. The wider ProbeBW up/down cycle is
+// symmetric: its average gain remains 1.0 while probing more aggressively.
+const STARTUP_PACING_GAIN: f64 = 4.0 * std::f64::consts::LN_2;
+const STARTUP_CWND_GAIN: f64 = 2.0 / std::f64::consts::LN_2;
+const PROBE_GAINS: [f64; 8] = [1.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CongestionState {
@@ -234,10 +241,10 @@ impl BbrLikeController {
             .min_rtt
             .unwrap_or(Duration::from_millis(100))
             .as_secs_f64();
-        let cwnd_gain = if self.state == CongestionState::ProbeRtt {
-            0.0
-        } else {
-            2.0
+        let cwnd_gain = match self.state {
+            CongestionState::ProbeRtt => 0.0,
+            CongestionState::Startup => STARTUP_CWND_GAIN,
+            CongestionState::Drain | CongestionState::ProbeBw => 2.0,
         };
         let cwnd = (self.bottleneck_bps as f64 * rtt * cwnd_gain / 8.0)
             .round()
@@ -245,7 +252,7 @@ impl BbrLikeController {
         self.cwnd_bytes = cwnd;
 
         let gain = match self.state {
-            CongestionState::Startup => 2.0,
+            CongestionState::Startup => STARTUP_PACING_GAIN,
             CongestionState::Drain => 0.5,
             CongestionState::ProbeBw => PROBE_GAINS[self.probe_cycle],
             CongestionState::ProbeRtt => 1.0,
@@ -413,13 +420,33 @@ mod tests {
         let mut controller = BbrLikeController::new(now);
         let initial = controller.pacing_bps;
         controller.on_delivery(
-            2_000_000,
+            4_000_000,
             Duration::from_secs(1),
             Some(Duration::from_millis(20)),
             now,
         );
         assert!(controller.pacing_bps > initial);
         assert_eq!(controller.min_rtt, Some(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn aggressive_startup_and_probe_gains_reach_the_pacer() {
+        let now = Instant::now();
+        let mut controller = BbrLikeController::new(now);
+        controller.bottleneck_bps = 100_000_000;
+        controller.min_rtt = Some(Duration::from_millis(20));
+
+        controller.update_rates();
+        assert!(controller.pacing_bps > 250_000_000);
+
+        controller.state = CongestionState::ProbeBw;
+        controller.probe_cycle = 0;
+        controller.update_rates();
+        assert!(controller.pacing_bps >= 150_000_000);
+
+        controller.probe_cycle = 1;
+        controller.update_rates();
+        assert!(controller.pacing_bps <= 50_000_000);
     }
 
     #[test]
