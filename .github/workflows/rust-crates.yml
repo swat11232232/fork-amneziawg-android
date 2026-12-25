@@ -10,7 +10,7 @@ on:
 
 jobs:
   test:
-    name: "lz4_flex / rustix / monoio"
+    name: "lz4_flex / rustix / etherparse"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
