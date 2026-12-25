@@ -8,6 +8,9 @@ mod key;
 mod rpc;
 mod session;
 
+#[cfg(test)]
+mod requested_crates_tests;
+
 pub mod proto {
     connectrpc::include_generated!();
 }
