@@ -1,5 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
-use crate::congestion::UdpPacer;
+use crate::titanium::TitaniumPacer;
 use crate::rpc::SessionRpcServer;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
@@ -436,7 +436,7 @@ struct SocketSet {
     v4: Arc<UdpSocket>,
     v6: Option<Arc<UdpSocket>>,
     amnezia: Amnezia3Config,
-    pacer: Arc<UdpPacer>,
+    titanium: Arc<TitaniumPacer>,
 }
 
 impl SocketSet {
@@ -491,7 +491,7 @@ async fn run_engine(
         v4: udp4,
         v6: udp6,
         amnezia,
-        pacer: Arc::new(UdpPacer::new()),
+        titanium: Arc::new(TitaniumPacer::new()),
     };
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
@@ -613,7 +613,7 @@ async fn tunnel_timers(
 
     loop {
         interval.tick().await;
-        sockets.pacer.tick(Instant::now());
+        sockets.titanium.tick(Instant::now());
         let packets = update_timers(&state, &sockets, &mut output[..]);
         send_network_packets(&sockets, packets).await;
     }
@@ -916,7 +916,7 @@ fn update_timers(
         let (_, _, rx_bytes, loss, rtt) = peer.tunnel.stats();
         if let Some(endpoint) = endpoint {
             sockets
-                .pacer
+                .titanium
                 .observe_peer(endpoint, rx_bytes, loss, rtt, now);
         }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
@@ -977,18 +977,18 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
                 )
             });
         if !is_control {
-            sockets.pacer.wait(packet.endpoint, packet.bytes.len()).await;
+            sockets.titanium.wait(packet.endpoint, packet.bytes.len()).await;
         }
 
         match socket.send_to(&packet.bytes, packet.endpoint).await {
             Ok(written) if written == packet.bytes.len() => {}
             Ok(_) => {
                 eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-                sockets.pacer.on_send_error(packet.endpoint);
+                sockets.titanium.on_send_error(packet.endpoint);
             }
             Err(error) => {
                 eprintln!("[awg-rust] UDP send failed: {error}");
-                sockets.pacer.on_send_error(packet.endpoint);
+                sockets.titanium.on_send_error(packet.endpoint);
             }
         }
     }
