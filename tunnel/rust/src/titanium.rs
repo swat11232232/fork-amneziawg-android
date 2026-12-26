@@ -16,31 +16,35 @@ const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const QUEUEING_RTT_MARGIN: Duration = Duration::from_millis(10);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
-// Use a faster BBR-style exponential startup than the previous 2.0 gain.
-// The cwnd gain is slightly higher so its derived rate cap does not cancel
-// the more aggressive pacing gain. The wider ProbeBW up/down cycle is
-// symmetric: its average gain remains 1.0 while probing more aggressively.
+// Titanium's Startup uses a faster BBR-style exponential gain than 2/ln2 so a
+// UDP-only controller without ACK clocking still ramps quickly. The cwnd gain
+// is slightly higher so its derived rate cap does not cancel the more
+// aggressive pacing gain. The wider ProbeBW up/down cycle is symmetric: its
+// average gain remains 1.0 while probing more aggressively.
 const STARTUP_PACING_GAIN: f64 = 4.0 * std::f64::consts::LN_2;
 const STARTUP_CWND_GAIN: f64 = 2.0 / std::f64::consts::LN_2;
 const PROBE_GAINS: [f64; 8] = [1.5, 0.5, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CongestionState {
+pub(crate) enum TitaniumState {
     Startup,
     Drain,
     ProbeBw,
     ProbeRtt,
 }
 
-/// A small, self-contained BBR-inspired controller.
+/// Titanium is the engine's self-contained, BBR-inspired pacing controller.
 ///
-/// BBR's TCP implementation is driven by ACK clocking. AmneziaWG runs over
-/// UDP and does not expose per-packet ACKs through this engine, so this type
-/// uses the feedback available from awgtun: received-byte delivery samples,
-/// downstream loss, and handshake RTT. It deliberately does not claim to be
-/// the kernel TCP BBR algorithm.
-pub(crate) struct BbrLikeController {
-    state: CongestionState,
+/// Like BBR it models the path with two estimates — bottleneck bandwidth
+/// (BtlBw) and round-trip propagation time (RTprop) — and paces packets at a
+/// state-dependent gain of the bandwidth estimate. BBR's TCP implementation is
+/// driven by ACK clocking; AmneziaWG runs over UDP and does not expose
+/// per-packet ACKs through this engine, so Titanium uses the feedback
+/// available from awgtun: received-byte delivery samples, downstream loss, and
+/// handshake RTT. It deliberately does not claim to be the kernel TCP BBR
+/// algorithm.
+pub(crate) struct TitaniumController {
+    state: TitaniumState,
     bottleneck_bps: u64,
     pacing_bps: u64,
     cwnd_bytes: u64,
@@ -56,10 +60,10 @@ pub(crate) struct BbrLikeController {
     next_send: Option<Instant>,
 }
 
-impl BbrLikeController {
+impl TitaniumController {
     pub(crate) fn new(now: Instant) -> Self {
         let mut controller = Self {
-            state: CongestionState::Startup,
+            state: TitaniumState::Startup,
             bottleneck_bps: INITIAL_BANDWIDTH_BPS,
             pacing_bps: INITIAL_BANDWIDTH_BPS,
             cwnd_bytes: INITIAL_CWND_BYTES,
@@ -157,8 +161,8 @@ impl BbrLikeController {
         let factor = (1.0 - loss).max(0.5);
         self.bottleneck_bps = ((self.bottleneck_bps as f64 * factor) as u64)
             .max(MIN_BANDWIDTH_BPS);
-        if self.state == CongestionState::Startup {
-            self.state = CongestionState::ProbeBw;
+        if self.state == TitaniumState::Startup {
+            self.state = TitaniumState::ProbeBw;
             self.probe_cycle = 0;
         }
         self.update_rates();
@@ -166,12 +170,12 @@ impl BbrLikeController {
 
     /// Advance the autonomous Startup/Drain/ProbeBW/ProbeRTT state machine.
     pub(crate) fn tick(&mut self, now: Instant) {
-        if self.state == CongestionState::ProbeRtt {
+        if self.state == TitaniumState::ProbeRtt {
             if self
                 .probe_rtt_until
                 .is_some_and(|until| now >= until)
             {
-                self.state = CongestionState::ProbeBw;
+                self.state = TitaniumState::ProbeBw;
                 self.probe_rtt_until = None;
                 self.probe_cycle = 0;
                 self.min_rtt = None;
@@ -183,7 +187,7 @@ impl BbrLikeController {
         } else if now.saturating_duration_since(self.min_rtt_updated) >= MIN_RTT_WINDOW
             && self.min_rtt.is_some()
         {
-            self.state = CongestionState::ProbeRtt;
+            self.state = TitaniumState::ProbeRtt;
             self.probe_rtt_until = Some(now + PROBE_RTT_DURATION);
             self.cwnd_bytes = MIN_CWND_BYTES;
             self.update_rates();
@@ -196,7 +200,7 @@ impl BbrLikeController {
         }
 
         match self.state {
-            CongestionState::Startup => {
+            TitaniumState::Startup => {
                 let grew_by_quarter = self.bottleneck_bps
                     >= self.last_round_rate.saturating_mul(5) / 4;
                 if grew_by_quarter {
@@ -205,17 +209,17 @@ impl BbrLikeController {
                     self.startup_low_rounds = self.startup_low_rounds.saturating_add(1);
                 }
                 if self.startup_low_rounds >= 3 {
-                    self.state = CongestionState::Drain;
+                    self.state = TitaniumState::Drain;
                 }
             }
-            CongestionState::Drain => {
-                self.state = CongestionState::ProbeBw;
+            TitaniumState::Drain => {
+                self.state = TitaniumState::ProbeBw;
                 self.probe_cycle = 0;
             }
-            CongestionState::ProbeBw => {
+            TitaniumState::ProbeBw => {
                 self.probe_cycle = (self.probe_cycle + 1) % PROBE_GAINS.len();
             }
-            CongestionState::ProbeRtt => {}
+            TitaniumState::ProbeRtt => {}
         }
         self.last_round_rate = self.bottleneck_bps;
         self.last_round = now;
@@ -242,9 +246,9 @@ impl BbrLikeController {
             .unwrap_or(Duration::from_millis(100))
             .as_secs_f64();
         let cwnd_gain = match self.state {
-            CongestionState::ProbeRtt => 0.0,
-            CongestionState::Startup => STARTUP_CWND_GAIN,
-            CongestionState::Drain | CongestionState::ProbeBw => 2.0,
+            TitaniumState::ProbeRtt => 0.0,
+            TitaniumState::Startup => STARTUP_CWND_GAIN,
+            TitaniumState::Drain | TitaniumState::ProbeBw => 2.0,
         };
         let cwnd = (self.bottleneck_bps as f64 * rtt * cwnd_gain / 8.0)
             .round()
@@ -252,10 +256,10 @@ impl BbrLikeController {
         self.cwnd_bytes = cwnd;
 
         let gain = match self.state {
-            CongestionState::Startup => STARTUP_PACING_GAIN,
-            CongestionState::Drain => 0.5,
-            CongestionState::ProbeBw => PROBE_GAINS[self.probe_cycle],
-            CongestionState::ProbeRtt => 1.0,
+            TitaniumState::Startup => STARTUP_PACING_GAIN,
+            TitaniumState::Drain => 0.5,
+            TitaniumState::ProbeBw => PROBE_GAINS[self.probe_cycle],
+            TitaniumState::ProbeRtt => 1.0,
         };
         let pacing = (self.bottleneck_bps as f64 * gain)
             .round()
@@ -283,7 +287,7 @@ fn duration_for_bytes(bytes: u64, rate_bps: u64) -> Duration {
 }
 
 struct PeerPacer {
-    controller: BbrLikeController,
+    controller: TitaniumController,
     last_rx_bytes: Option<usize>,
     last_observation: Instant,
     last_loss: f32,
@@ -292,7 +296,7 @@ struct PeerPacer {
 impl PeerPacer {
     fn new(now: Instant) -> Self {
         Self {
-            controller: BbrLikeController::new(now),
+            controller: TitaniumController::new(now),
             last_rx_bytes: None,
             last_observation: now,
             last_loss: 0.0,
@@ -333,12 +337,14 @@ impl PeerPacer {
     }
 }
 
-/// Per-endpoint asynchronous pacing shared by all engine tasks.
-pub(crate) struct UdpPacer {
+/// Titanium asynchronous pacing shared by all engine tasks: one
+/// [`TitaniumController`] per peer endpoint, plus the per-peer observation
+/// state that feeds it.
+pub(crate) struct TitaniumPacer {
     peers: Mutex<HashMap<SocketAddr, PeerPacer>>,
 }
 
-impl UdpPacer {
+impl TitaniumPacer {
     pub(crate) fn new() -> Self {
         Self {
             peers: Mutex::new(HashMap::new()),
@@ -409,7 +415,7 @@ mod tests {
     #[test]
     fn reservations_do_not_allow_an_immediate_burst() {
         let now = Instant::now();
-        let mut controller = BbrLikeController::new(now);
+        let mut controller = TitaniumController::new(now);
         assert_eq!(controller.reserve(1200, now), Duration::ZERO);
         assert!(controller.reserve(1200, now) > Duration::ZERO);
     }
@@ -417,7 +423,7 @@ mod tests {
     #[test]
     fn delivery_and_rtt_feedback_update_the_model() {
         let now = Instant::now();
-        let mut controller = BbrLikeController::new(now);
+        let mut controller = TitaniumController::new(now);
         let initial = controller.pacing_bps;
         controller.on_delivery(
             4_000_000,
@@ -432,14 +438,14 @@ mod tests {
     #[test]
     fn aggressive_startup_and_probe_gains_reach_the_pacer() {
         let now = Instant::now();
-        let mut controller = BbrLikeController::new(now);
+        let mut controller = TitaniumController::new(now);
         controller.bottleneck_bps = 100_000_000;
         controller.min_rtt = Some(Duration::from_millis(20));
 
         controller.update_rates();
         assert!(controller.pacing_bps > 250_000_000);
 
-        controller.state = CongestionState::ProbeBw;
+        controller.state = TitaniumState::ProbeBw;
         controller.probe_cycle = 0;
         controller.update_rates();
         assert!(controller.pacing_bps >= 150_000_000);
@@ -452,7 +458,7 @@ mod tests {
     #[test]
     fn loss_backs_off_without_manual_configuration() {
         let now = Instant::now();
-        let mut controller = BbrLikeController::new(now);
+        let mut controller = TitaniumController::new(now);
         let initial = controller.pacing_bps;
         controller.on_loss(0.5);
         assert!(controller.pacing_bps < initial);
@@ -461,18 +467,18 @@ mod tests {
     #[test]
     fn probe_rtt_is_time_bounded() {
         let now = Instant::now();
-        let mut controller = BbrLikeController::new(now);
+        let mut controller = TitaniumController::new(now);
         controller.on_rtt(Duration::from_millis(20), now);
         controller.tick(now + MIN_RTT_WINDOW + Duration::from_millis(1));
-        assert_eq!(controller.state, CongestionState::ProbeRtt);
+        assert_eq!(controller.state, TitaniumState::ProbeRtt);
         controller.tick(now + MIN_RTT_WINDOW + PROBE_RTT_DURATION + Duration::from_millis(1));
-        assert_eq!(controller.state, CongestionState::ProbeBw);
+        assert_eq!(controller.state, TitaniumState::ProbeBw);
     }
 
     #[test]
     fn idle_peer_context_is_reclaimed() {
         let now = Instant::now();
-        let pacer = UdpPacer::new();
+        let pacer = TitaniumPacer::new();
         let endpoint = "192.0.2.1:51820".parse().unwrap();
         pacer.observe_peer(endpoint, 0, 0.0, None, now);
         assert_eq!(pacer.peers.lock().len(), 1);

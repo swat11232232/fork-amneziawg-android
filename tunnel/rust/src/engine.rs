@@ -1,5 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
-use crate::congestion::UdpPacer;
+use crate::titanium::TitaniumPacer;
 use crate::rpc::SessionRpcServer;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
@@ -436,7 +436,7 @@ struct SocketSet {
     v4: Arc<UdpSocket>,
     v6: Option<Arc<UdpSocket>>,
     amnezia: Amnezia3Config,
-    pacer: Arc<UdpPacer>,
+    pacer: Arc<TitaniumPacer>,
 }
 
 impl SocketSet {
@@ -491,7 +491,7 @@ async fn run_engine(
         v4: udp4,
         v6: udp6,
         amnezia,
-        pacer: Arc::new(UdpPacer::new()),
+        pacer: Arc::new(TitaniumPacer::new()),
     };
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
