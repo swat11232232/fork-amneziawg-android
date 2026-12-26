@@ -2,7 +2,7 @@
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
 
-This is an Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg). The userspace tunnel engine is Rust: the AmneziaWG/WireGuard protocol and X25519 operations are provided by [awgtun](https://github.com/AYastrebov/awgtun), and the Android packet pumps use Tokio and `Bytes`. Android's `VpnService`, UI, and kernel-module/`awg-quick` integration remain platform glue.
+This is an Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg). The userspace tunnel engine is Rust: the AmneziaWG/WireGuard protocol and X25519 operations are provided by [awgtun](https://github.com/AYastrebov/awgtun), and the Android packet pumps use Tokio and `Bytes`. Android's `VpnService`, UI, and kernel-module/`awg-quick` integration remain platform glue. The userspace engine's autonomous, BBR-inspired UDP pacer is called **Titanium**.
 
 ## Building
 
@@ -25,6 +25,6 @@ macOS users may need [flock(1)](https://github.com/discoteq/flock).
 
 The userspace engine includes these related mechanisms:
 
-- **BBR-like UDP pacing** (`tunnel/rust/src/congestion.rs`): each peer endpoint has its own Startup/Drain/ProbeBW/ProbeRTT-style controller. It uses awgtun's handshake RTT, downstream loss estimate, and received-byte counters; no sysctl, root operation, or manual tuning is required. UDP has no per-packet ACK equivalent in this engine, so this is deliberately a BBR-inspired approximation, not the Linux TCP BBR algorithm. Handshake and cookie control datagrams bypass the data pacing queue, and packet bytes are not modified.
+- **Titanium pacing** (`tunnel/rust/src/titanium.rs`): *Titanium* is this engine's name for its autonomous, BBR-inspired UDP pacer. Each peer endpoint gets its own controller: a bandwidth/RTT model plus a Startup/Drain/ProbeBW/ProbeRTT-style state machine that together set a pacing rate and a congestion window. Titanium is BBR-*inspired*, not BBR: the kernel's TCP BBR is clocked by per-packet ACKs, and AmneziaWG runs over UDP with no ACK channel, so the model is fed by awgtun's handshake RTT, downstream loss estimate, and received-byte counters. No sysctl, root operation, or manual tuning is required; handshake and cookie control datagrams bypass the data pacing queue, and packet bytes are not modified.
 - **ConnectRPC session metadata** (`proto/awg/session/v1/session.proto`): the schema generates the Rust service and the Android Connect-Kotlin client. While a userspace tunnel is active, Rust serves `SessionService.GetSessionMetadata` on an ephemeral `127.0.0.1` port. JNI exposes only that port; `TunnelManager.getSessionMetadata` uses the generated RPC client and returns the session UUIDv4, creation time, and peer count. The listener is read-only, loopback-only, and stopped with the tunnel. Android cleartext traffic is allowed only for `localhost`; this RPC is not part of AmneziaWG/WireGuard packets.
 - **Per-session UUIDv4**: a new identity is created when a tunnel engine starts. The ConnectRPC response is the Android API for reading it; stopping and starting a tunnel creates a new identity.
