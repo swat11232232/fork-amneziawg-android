@@ -1,8 +1,8 @@
 <resources>
     <!-- Pure black background (AMOLED) and red "add config" button. -->
     <color name="pure_black">#000000</color>
-    <color name="add_config_fab">#FF0000</color>
-    <color name="add_config_fab_pressed">#CC0000</color>
+    <color name="add_config_fab">#A60800</color>
+    <color name="add_config_fab_pressed">#850600</color>
     <color name="seed">#1a73e8</color>
     <color name="md_theme_light_primary">#15181B</color>
     <color name="md_theme_light_onPrimary">#FFFFFF</color>
