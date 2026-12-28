@@ -96,7 +96,9 @@ class SessionRpcClient(port: Int) : Closeable {
             "ConnectRPC returned a non-UUIDv4 session ID"
         }
 
-        val configHashBytes = message.configSha3_256.toByteArray()
+        // protoc drops the underscore before the digit segment, hence
+        // configSha3256 for the config_sha3_256 field.
+        val configHashBytes = message.configSha3256.toByteArray()
         check(configHashBytes.size == CONFIG_HASH_BYTES) {
             "ConnectRPC returned an invalid config SHA3-256 digest"
         }
