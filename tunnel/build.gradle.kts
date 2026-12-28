@@ -125,7 +125,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    namespace = "${pkg}.tunnel"
+    // See ui/build.gradle.kts: namespace must match the source packages
+    // (org.amnezia.awg.*), not the fork's applicationId in pkg. pkg is
+    // still used above for the CMake ANDROID_PACKAGE_NAME (the actual
+    // applicationId at runtime).
+    namespace = "org.amnezia.awg.tunnel"
     externalNativeBuild {
         cmake {
             path("tools/CMakeLists.txt")

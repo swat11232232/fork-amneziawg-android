@@ -17,7 +17,12 @@ android {
         dataBinding = true
         viewBinding = true
     }
-    namespace = pkg
+    // namespace (generated R/BR/BuildConfig package) must match the source
+    // root package org.amnezia.awg.*. It is intentionally NOT the fork's
+    // applicationId ("org.amnezia.awgr" from gradle.properties): AGP
+    // separates the two, and using pkg here generates R/BR/BuildConfig in
+    // org.amnezia.awgr, which no source file imports.
+    namespace = "org.amnezia.awg"
     defaultConfig {
         applicationId = pkg
         targetSdk = 36

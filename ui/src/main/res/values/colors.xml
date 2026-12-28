@@ -1,4 +1,8 @@
 <resources>
+    <!-- Pure black background (AMOLED) and red "add config" button. -->
+    <color name="pure_black">#000000</color>
+    <color name="add_config_fab">#A60800</color>
+    <color name="add_config_fab_pressed">#850600</color>
     <color name="seed">#1a73e8</color>
     <color name="md_theme_light_primary">#15181B</color>
     <color name="md_theme_light_onPrimary">#FFFFFF</color>
@@ -46,9 +50,11 @@
     <color name="md_theme_dark_errorContainer">#93000A</color>
     <color name="md_theme_dark_onError">#690005</color>
     <color name="md_theme_dark_onErrorContainer">#FFDAD6</color>
-    <color name="md_theme_dark_background">#1B1B1F</color>
+    <!-- Pure black #000000 instead of the default M3 dark grey #1B1B1F.
+         onBackground/onSurface stays light for contrast on black. -->
+    <color name="md_theme_dark_background">#000000</color>
     <color name="md_theme_dark_onBackground">#E3E2E6</color>
-    <color name="md_theme_dark_surface">#1B1B1F</color>
+    <color name="md_theme_dark_surface">#000000</color>
     <color name="md_theme_dark_onSurface">#E3E2E6</color>
     <color name="md_theme_dark_surfaceVariant">#44474F</color>
     <color name="md_theme_dark_onSurfaceVariant">#C4C6D0</color>

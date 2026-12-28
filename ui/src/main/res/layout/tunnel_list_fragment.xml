@@ -76,7 +76,10 @@
             android:layout_gravity="bottom|end"
             android:layout_margin="@dimen/fab_margin"
             android:nextFocusUp="@id/tunnel_list"
-            app:srcCompat="@drawable/ic_action_add_white" />
+            app:backgroundTint="@color/add_config_fab_background"
+            app:rippleColor="#4DFFFFFF"
+            app:srcCompat="@drawable/ic_action_add_white"
+            app:tint="@android:color/white" />
 
     </androidx.coordinatorlayout.widget.CoordinatorLayout>
 </layout>
