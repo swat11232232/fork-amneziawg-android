@@ -9,7 +9,9 @@ import com.connectrpc.protocols.NetworkProtocol
 import kotlinx.coroutines.Dispatchers
 import okhttp3.Dns
 import okhttp3.OkHttpClient
+import org.amnezia.awg.rpc.session.v1.GetPeerPacingStatsRequest
 import org.amnezia.awg.rpc.session.v1.GetSessionMetadataRequest
+import org.amnezia.awg.rpc.session.v1.PeerPacingStats as PeerPacingStatsMessage
 import org.amnezia.awg.rpc.session.v1.SessionServiceClient
 import org.amnezia.awg.rpc.session.v1.SessionMetadata as SessionMetadataMessage
 import java.io.Closeable
@@ -25,7 +27,31 @@ data class SessionMetadata(
     val sessionId: UUID,
     val createdAtUnixMs: Long,
     val peerCount: Long,
+    /** Lowercase hex of the SHA3-256 fingerprint of the exact userspace config the session runs. */
+    val configSha3_256Hex: String,
 )
+
+/**
+ * Application-level view of one peer's pacing feedback, as served by
+ * `SessionService.GetPeerPacingStats` and consumed by the Rust Titanium
+ * pacer. [deliveredBytes] and [elapsedMs] are measured since the previous
+ * RPC call for this peer (the in-engine Titanium poller is the intended
+ * periodic consumer; see the schema comments).
+ */
+data class PeerPacingStats(
+    val endpointIp: String,
+    val endpointPort: Long,
+    /** Lowercase hex of the 32-byte peer public key, or empty if absent. */
+    val publicKeyHex: String,
+    val rxBytes: Long,
+    val deliveredBytes: Long,
+    val elapsedMs: Long,
+    val rttMs: Long?,
+    val loss: Float,
+)
+
+private fun ByteArray.toLowerHex(): String =
+    joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
 
 /** Connect-Kotlin client for the Rust engine's loopback-only session service. */
 class SessionRpcClient(port: Int) : Closeable {
@@ -70,11 +96,41 @@ class SessionRpcClient(port: Int) : Closeable {
             "ConnectRPC returned a non-UUIDv4 session ID"
         }
 
+        val configHashBytes = message.configSha3_256.toByteArray()
+        check(configHashBytes.size == CONFIG_HASH_BYTES) {
+            "ConnectRPC returned an invalid config SHA3-256 digest"
+        }
+
         return SessionMetadata(
             sessionId = sessionId,
             createdAtUnixMs = message.createdAtUnixMs,
             peerCount = Integer.toUnsignedLong(message.peerCount),
+            configSha3_256Hex = configHashBytes.toLowerHex(),
         )
+    }
+
+    /** Fetch per-peer pacing feedback using the generated ConnectRPC client. */
+    suspend fun getPeerPacingStats(): List<PeerPacingStats> {
+        val message = sessionService.getPeerPacingStats(
+            GetPeerPacingStatsRequest.getDefaultInstance(),
+        ).getOrThrow()
+        return message.peersList.map { peer: PeerPacingStatsMessage ->
+            val publicKeyBytes = peer.publicKey.toByteArray()
+            PeerPacingStats(
+                endpointIp = peer.endpointIp,
+                endpointPort = Integer.toUnsignedLong(peer.endpointPort),
+                publicKeyHex = if (publicKeyBytes.size == PUBLIC_KEY_BYTES) {
+                    publicKeyBytes.toLowerHex()
+                } else {
+                    ""
+                },
+                rxBytes = peer.rxBytes,
+                deliveredBytes = peer.deliveredBytes,
+                elapsedMs = peer.elapsedMs,
+                rttMs = if (peer.hasRttMs()) Integer.toUnsignedLong(peer.rttMs) else null,
+                loss = peer.loss,
+            )
+        }
     }
 
     override fun close() {
@@ -86,6 +142,8 @@ class SessionRpcClient(port: Int) : Closeable {
     private companion object {
         const val LOOPBACK_HOST = "localhost"
         const val UUID_BYTES = 16
+        const val CONFIG_HASH_BYTES = 32
+        const val PUBLIC_KEY_BYTES = 32
         val LOOPBACK_ADDRESS = byteArrayOf(127, 0, 0, 1)
     }
 }

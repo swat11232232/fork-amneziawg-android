@@ -9,10 +9,19 @@
 //! delivery samples, the downstream loss estimate, and the handshake RTT -
 //! and it never rewrites packet bytes, invents UDP ACKs, or needs sysctl or
 //! root-level tuning.
+//!
+//! The feedback reaches Titanium over the loopback ConnectRPC service
+//! (`SessionService.GetPeerPacingStats`): the engine timer publishes raw
+//! awgtun counters into the RPC feed, and [`TitaniumPacer::poll_rpc`]
+//! consumes the per-peer delivered bytes, elapsed time, RTT, and loss the
+//! RPC endpoint derives from them. Titanium no longer reads `Tunn::stats()`
+//! directly.
 
+use crate::proto::awg::session::v1::{GetPeerPacingStatsRequest, SessionServiceClient};
+use connectrpc::client::HttpClient;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 const INITIAL_BANDWIDTH_BPS: u64 = 20_000_000;
@@ -49,8 +58,9 @@ pub(crate) enum TitaniumState {
 ///
 /// BBR's TCP implementation is driven by ACK clocking. AmneziaWG runs over
 /// UDP and does not expose per-packet ACKs through this engine, so this type
-/// uses the feedback available from awgtun: received-byte delivery samples,
-/// downstream loss, and handshake RTT. It deliberately does not claim to be
+/// uses the feedback available from awgtun (delivered over the loopback
+/// `GetPeerPacingStats` RPC): received-byte delivery samples, downstream
+/// loss, and handshake RTT. It deliberately does not claim to be
 /// the kernel TCP BBR algorithm; "Titanium" is the name this engine gives to
 /// its own approximation.
 pub(crate) struct TitaniumController {
@@ -298,7 +308,6 @@ fn duration_for_bytes(bytes: u64, rate_bps: u64) -> Duration {
 
 struct TitaniumPeer {
     controller: TitaniumController,
-    last_rx_bytes: Option<usize>,
     last_observation: Instant,
     last_loss: f32,
 }
@@ -307,32 +316,29 @@ impl TitaniumPeer {
     fn new(now: Instant) -> Self {
         Self {
             controller: TitaniumController::new(now),
-            last_rx_bytes: None,
             last_observation: now,
             last_loss: 0.0,
         }
     }
 
+    /// Incorporate one RPC pacing sample: the delivered bytes and elapsed
+    /// window are derived by the `GetPeerPacingStats` endpoint, so this
+    /// only forwards them (plus RTT and loss) to the controller.
     fn observe(
         &mut self,
-        rx_bytes: usize,
+        delivered_bytes: u64,
+        elapsed: Duration,
         loss: f32,
-        rtt_ms: Option<u32>,
+        rtt: Option<Duration>,
         now: Instant,
     ) {
-        let rtt = rtt_ms.map(|millis| Duration::from_millis(millis as u64));
         if let Some(rtt) = rtt {
             self.controller.on_rtt(rtt, now);
         }
-
-        let previous_rx = self.last_rx_bytes.replace(rx_bytes);
-        let elapsed = now.saturating_duration_since(self.last_observation);
         self.last_observation = now;
-        if let Some(previous_rx) = previous_rx {
-            let delivered = rx_bytes.saturating_sub(previous_rx) as u64;
-            if delivered > 0 && !elapsed.is_zero() {
-                self.controller.on_delivery(delivered, elapsed, rtt, now);
-            }
+        if delivered_bytes > 0 && !elapsed.is_zero() {
+            self.controller
+                .on_delivery(delivered_bytes, elapsed, rtt, now);
         }
 
         let loss = if loss.is_finite() {
@@ -345,6 +351,15 @@ impl TitaniumPeer {
         }
         self.last_loss = loss;
     }
+}
+
+/// Reassemble a peer endpoint from the textual IP and port carried by an RPC
+/// pacing sample. Constructing the address (rather than parsing a joined
+/// string) keeps IPv6 endpoints unambiguous.
+fn endpoint_from_rpc(ip: &str, port: u32) -> Option<SocketAddr> {
+    let ip: IpAddr = ip.parse().ok()?;
+    let port = u16::try_from(port).ok()?;
+    Some(SocketAddr::new(ip, port))
 }
 
 /// Titanium's shared entry point: per-endpoint asynchronous pacing used by
@@ -401,19 +416,51 @@ impl TitaniumPacer {
         }
     }
 
-    pub(crate) fn observe_peer(
+    pub(crate) fn observe_sample(
         &self,
         endpoint: SocketAddr,
-        rx_bytes: usize,
+        delivered_bytes: u64,
+        elapsed: Duration,
         loss: f32,
         rtt_ms: Option<u32>,
         now: Instant,
     ) {
+        let rtt = rtt_ms.map(|millis| Duration::from_millis(millis as u64));
         self.peers
             .lock()
             .entry(endpoint)
             .or_insert_with(|| TitaniumPeer::new(now))
-            .observe(rx_bytes, loss, rtt_ms, now);
+            .observe(delivered_bytes, elapsed, loss, rtt, now);
+    }
+
+    /// Fetch per-peer pacing feedback through the loopback
+    /// `SessionService.GetPeerPacingStats` RPC and fold every sample into
+    /// its endpoint's controller. A failed call (e.g. the listener is
+    /// momentarily busy) simply skips this round: the last computed pacing
+    /// rate stays in effect and the next poll retries.
+    pub(crate) async fn poll_rpc(&self, client: &SessionServiceClient<HttpClient>) {
+        let Ok(response) = client
+            .get_peer_pacing_stats(GetPeerPacingStatsRequest {
+                ..Default::default()
+            })
+            .await
+        else {
+            return;
+        };
+        let now = Instant::now();
+        for peer in response.into_owned().peers {
+            let Some(endpoint) = endpoint_from_rpc(&peer.endpoint_ip, peer.endpoint_port) else {
+                continue;
+            };
+            self.observe_sample(
+                endpoint,
+                peer.delivered_bytes,
+                Duration::from_millis(peer.elapsed_ms),
+                peer.loss,
+                peer.rtt_ms,
+                now,
+            );
+        }
     }
 }
 
@@ -489,10 +536,49 @@ mod tests {
         let now = Instant::now();
         let pacer = TitaniumPacer::new();
         let endpoint = "192.0.2.1:51820".parse().unwrap();
-        pacer.observe_peer(endpoint, 0, 0.0, None, now);
+        pacer.observe_sample(endpoint, 0, Duration::ZERO, 0.0, None, now);
         assert_eq!(pacer.peers.lock().len(), 1);
         pacer.tick(now + PEER_IDLE_TIMEOUT + Duration::from_secs(1));
         assert_eq!(pacer.peers.lock().len(), 0);
+    }
+
+    #[test]
+    fn rpc_sample_drives_the_peer_controller() {
+        let now = Instant::now();
+        let pacer = TitaniumPacer::new();
+        let endpoint = "192.0.2.1:51820".parse().unwrap();
+        pacer.observe_sample(endpoint, 0, Duration::ZERO, 0.0, None, now);
+        let initial = pacer.peers.lock()[&endpoint].controller.pacing_bps;
+
+        // A delivered/elapsed/RTT sample as returned by GetPeerPacingStats.
+        pacer.observe_sample(
+            endpoint,
+            4_000_000,
+            Duration::from_secs(1),
+            0.0,
+            Some(20),
+            now,
+        );
+        let peers = pacer.peers.lock();
+        assert!(peers[&endpoint].controller.pacing_bps > initial);
+        assert_eq!(
+            peers[&endpoint].controller.min_rtt,
+            Some(Duration::from_millis(20))
+        );
+    }
+
+    #[test]
+    fn rpc_endpoints_parse_for_both_families_and_reject_garbage() {
+        assert_eq!(
+            endpoint_from_rpc("192.0.2.1", 51820),
+            Some("192.0.2.1:51820".parse().unwrap())
+        );
+        assert_eq!(
+            endpoint_from_rpc("2001:db8::1", 51820),
+            Some("[2001:db8::1]:51820".parse().unwrap())
+        );
+        assert_eq!(endpoint_from_rpc("not-an-ip", 51820), None);
+        assert_eq!(endpoint_from_rpc("192.0.2.1", 70_000), None);
     }
 
     #[test]

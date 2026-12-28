@@ -12,12 +12,15 @@ pub(crate) struct SessionMetadata {
     session_id: Uuid,
     created_at_unix_ms: u64,
     peer_count: u32,
+    config_sha3_256: [u8; 32],
 }
 
 impl SessionMetadata {
     /// Create a fresh session identity. `Uuid::new_v4` uses the operating
     /// system random source and sets both the version and variant bits.
-    pub(crate) fn new(peer_count: usize) -> Self {
+    /// `config_sha3_256` is the SHA3-256 fingerprint of the exact userspace
+    /// config the session was started with (see `config::sha3_256`).
+    pub(crate) fn new(peer_count: usize, config_sha3_256: [u8; 32]) -> Self {
         let created_at_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -27,6 +30,7 @@ impl SessionMetadata {
             session_id: Uuid::new_v4(),
             created_at_unix_ms,
             peer_count: peer_count.min(u32::MAX as usize) as u32,
+            config_sha3_256,
         }
     }
 
@@ -35,6 +39,7 @@ impl SessionMetadata {
             session_id: self.session_id.as_bytes().to_vec(),
             created_at_unix_ms: self.created_at_unix_ms,
             peer_count: self.peer_count,
+            config_sha3_256: self.config_sha3_256.to_vec(),
             ..Default::default()
         }
     }
@@ -46,8 +51,8 @@ mod tests {
 
     #[test]
     fn new_sessions_get_distinct_random_v4_identities() {
-        let first = SessionMetadata::new(1);
-        let second = SessionMetadata::new(1);
+        let first = SessionMetadata::new(1, [0; 32]);
+        let second = SessionMetadata::new(1, [0; 32]);
         assert_ne!(first.session_id, second.session_id);
         assert_eq!(first.session_id.get_version(), Some(Version::Random));
         assert_eq!(second.session_id.get_version(), Some(Version::Random));
@@ -60,11 +65,13 @@ mod tests {
             session_id: id,
             created_at_unix_ms: 1_700_000_000_123,
             peer_count: 2,
+            config_sha3_256: [7; 32],
         };
 
         let message = metadata.to_rpc_message();
         assert_eq!(message.session_id.as_slice(), id.as_bytes());
         assert_eq!(message.created_at_unix_ms, 1_700_000_000_123);
         assert_eq!(message.peer_count, 2);
+        assert_eq!(message.config_sha3_256, vec![7; 32]);
     }
 }
