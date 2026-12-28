@@ -295,7 +295,7 @@ mod tests {
     #[test]
     fn parsed_config_hash_is_sha3_of_the_exact_input_and_changes_with_it() {
         let config = format!(
-            "private_key={PRIVATE_KEY}\\nmtu=1280\\npublic_key={PRIVATE_KEY}\\nallowed_ip=0.0.0.0/0\\n"
+            "private_key={PRIVATE_KEY}\nmtu=1280\npublic_key={PRIVATE_KEY}\nallowed_ip=0.0.0.0/0\n"
         );
         let parsed = parse_userspace_config(&config).expect("valid UAPI settings");
         assert_eq!(parsed.config_sha3_256, sha3_256(config.as_bytes()));
