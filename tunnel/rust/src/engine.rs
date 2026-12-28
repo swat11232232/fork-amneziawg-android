@@ -1,4 +1,4 @@
-use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::config::{hash_config_sha3_256, parse_userspace_config, select_route, IpPrefix, Route};
 use crate::titanium::TitaniumPacer;
 use crate::rpc::SessionRpcServer;
 use crate::session::SessionMetadata;
@@ -83,10 +83,17 @@ pub(crate) struct EngineRecord {
     session: Arc<Mutex<Option<SessionMetadata>>>,
     rpc_server: Mutex<Option<SessionRpcServer>>,
     rpc_port: AtomicI32,
+    // One pacer shared by the packet pumps (inside `run_engine`) and the
+    // session RPC server, so pacing samples reported over RPC land in the
+    // controller that actually paces the data path and vice versa.
+    titanium: Arc<TitaniumPacer>,
+    // SHA3-256 of the exact configuration text the engine was created with.
+    config_hash: [u8; 32],
 }
 
 impl EngineRecord {
     fn new(tun_fd: OwnedFd, userspace_config: &str) -> Result<Self, String> {
+        let config_hash = hash_config_sha3_256(userspace_config);
         let mut parsed = parse_userspace_config(userspace_config)?;
         let private_key = StaticSecret::from(parsed.private_key);
         parsed.private_key.zeroize();
@@ -189,6 +196,8 @@ impl EngineRecord {
             session: Arc::new(Mutex::new(None)),
             rpc_server: Mutex::new(None),
             rpc_port: AtomicI32::new(-1),
+            titanium: Arc::new(TitaniumPacer::new()),
+            config_hash,
         })
     }
 
@@ -207,7 +216,7 @@ impl EngineRecord {
         let udp6 = self.udp6.lock().take();
 
         let peer_count = self.state.lock().peers.len();
-        *self.session.lock() = Some(SessionMetadata::new(peer_count));
+        *self.session.lock() = Some(SessionMetadata::new(peer_count, self.config_hash));
 
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -227,6 +236,7 @@ impl EngineRecord {
             tun_fd,
             udp4,
             udp6,
+            Arc::clone(&self.titanium),
             receiver,
             startup_tx,
         ));
@@ -249,7 +259,10 @@ impl EngineRecord {
             }
         }
 
-        let rpc_server = match runtime.block_on(SessionRpcServer::bind(Arc::clone(&self.session))) {
+        let rpc_server = match runtime.block_on(SessionRpcServer::bind(
+            Arc::clone(&self.session),
+            Arc::clone(&self.titanium),
+        )) {
             Ok(server) => server,
             Err(error) => {
                 eprintln!("[awg-rust] failed to start the session RPC server: {error}");
@@ -454,6 +467,7 @@ async fn run_engine(
     tun_fd: OwnedFd,
     udp4_std: StdUdpSocket,
     udp6_std: Option<StdUdpSocket>,
+    titanium: Arc<TitaniumPacer>,
     mut stop: watch::Receiver<bool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
@@ -491,7 +505,7 @@ async fn run_engine(
         v4: udp4,
         v6: udp6,
         amnezia,
-        titanium: Arc::new(TitaniumPacer::new()),
+        titanium,
     };
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));

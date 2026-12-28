@@ -22,6 +22,7 @@ import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.StatusCallback
 import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.rpc.SessionMetadata
+import org.amnezia.awg.rpc.TitaniumPeerState
 import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
 import org.amnezia.awg.util.ErrorMessages
@@ -64,6 +65,46 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         return withContext(Dispatchers.IO) {
             try {
                 client.getSessionMetadata()
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    /**
+     * Fetch the active tunnel's Titanium pacing snapshot over the local ConnectRPC service.
+     * Returns null when the tunnel is down or uses the kernel backend.
+     */
+    suspend fun getTitaniumState(tunnel: ObservableTunnel): List<TitaniumPeerState>? {
+        val backend = getBackend() as? RustBackend ?: return null
+        val client = backend.createSessionRpcClient(tunnel) ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                client.getTitaniumState()
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    /**
+     * Report one pacing feedback sample to the active tunnel's Titanium
+     * controller and return its updated snapshot. Returns null when the
+     * tunnel is down or uses the kernel backend.
+     */
+    suspend fun reportPacingSample(
+        tunnel: ObservableTunnel,
+        endpoint: String,
+        deliveredBytes: Long,
+        elapsedMs: Long,
+        rttMs: Long,
+        lossPpm: Int,
+    ): TitaniumPeerState? {
+        val backend = getBackend() as? RustBackend ?: return null
+        val client = backend.createSessionRpcClient(tunnel) ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                client.reportPacingSample(endpoint, deliveredBytes, elapsedMs, rttMs, lossPpm)
             } finally {
                 client.close()
             }

@@ -129,6 +129,24 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetConfig<'local>(
         .unwrap_or(ptr::null_mut())
 }
 
+/// SHA3-256 digest (32 bytes) of the exact UTF-8 bytes of a configuration
+/// string, or null when the string cannot be read.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_awgConfigSha3_256<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    config: JString<'local>,
+) -> jbyteArray {
+    let Ok(config) = env.get_string(&config) else {
+        return ptr::null_mut();
+    };
+    let config: String = config.into();
+    let hash = crate::config::hash_config_sha3_256(&config);
+    env.byte_array_from_slice(&hash)
+        .map(JByteArray::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
 /// Return the port of the active session's loopback-only ConnectRPC server, or -1 when inactive.
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgGetSessionRpcPort(

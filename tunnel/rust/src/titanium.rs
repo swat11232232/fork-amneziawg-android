@@ -44,6 +44,36 @@ pub(crate) enum TitaniumState {
     ProbeRtt,
 }
 
+impl TitaniumState {
+    /// Numeric code used on the ConnectRPC wire (`TitaniumPeerState.state`
+    /// in `session.proto`). Kept next to the state machine so the mapping
+    /// cannot drift away from the variants.
+    pub(crate) fn rpc_code(self) -> u32 {
+        match self {
+            TitaniumState::Startup => 1,
+            TitaniumState::Drain => 2,
+            TitaniumState::ProbeBw => 3,
+            TitaniumState::ProbeRtt => 4,
+        }
+    }
+}
+
+/// Point-in-time view of one endpoint's Titanium controller. This is the
+/// internal representation handed to the session RPC; it deliberately does
+/// not depend on the generated Protobuf types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TitaniumPeerSnapshot {
+    pub(crate) endpoint: SocketAddr,
+    pub(crate) state: TitaniumState,
+    pub(crate) pacing_bps: u64,
+    pub(crate) bottleneck_bps: u64,
+    pub(crate) cwnd_bytes: u64,
+    pub(crate) min_rtt: Option<Duration>,
+    pub(crate) last_rtt: Option<Duration>,
+    pub(crate) loss_ppm: u32,
+    pub(crate) probe_cycle: u32,
+}
+
 /// Titanium's per-endpoint controller: the bandwidth/RTT model, the
 /// gain schedule, and the pacing/cwnd reservation state.
 ///
@@ -345,6 +375,52 @@ impl TitaniumPeer {
         }
         self.last_loss = loss;
     }
+
+    /// Fold one externally reported pacing sample into the controller. This
+    /// mirrors [`TitaniumPeer::observe`] field for field; the only
+    /// difference is that delivery is reported as a byte count over an
+    /// elapsed interval instead of being derived from cumulative counters.
+    fn report(
+        &mut self,
+        delivered_bytes: u64,
+        elapsed: Duration,
+        rtt: Option<Duration>,
+        loss_ppm: u32,
+        now: Instant,
+    ) {
+        if let Some(rtt) = rtt {
+            self.controller.on_rtt(rtt, now);
+        }
+        if delivered_bytes > 0 && !elapsed.is_zero() {
+            self.controller.on_delivery(delivered_bytes, elapsed, rtt, now);
+        }
+
+        let loss = loss_ppm.min(1_000_000) as f32 / 1_000_000.0;
+        if loss > self.last_loss + 0.01 {
+            self.controller.on_loss(loss);
+        }
+        self.last_loss = loss;
+        self.last_observation = now;
+    }
+
+    fn snapshot(&self, endpoint: SocketAddr) -> TitaniumPeerSnapshot {
+        let loss_ppm = if self.last_loss.is_finite() {
+            (self.last_loss.clamp(0.0, 1.0) * 1_000_000.0).round() as u32
+        } else {
+            0
+        };
+        TitaniumPeerSnapshot {
+            endpoint,
+            state: self.controller.state,
+            pacing_bps: self.controller.pacing_bps,
+            bottleneck_bps: self.controller.bottleneck_bps,
+            cwnd_bytes: self.controller.cwnd_bytes,
+            min_rtt: self.controller.min_rtt,
+            last_rtt: self.controller.last_rtt,
+            loss_ppm,
+            probe_cycle: self.controller.probe_cycle as u32,
+        }
+    }
 }
 
 /// Titanium's shared entry point: per-endpoint asynchronous pacing used by
@@ -414,6 +490,42 @@ impl TitaniumPacer {
             .entry(endpoint)
             .or_insert_with(|| TitaniumPeer::new(now))
             .observe(rx_bytes, loss, rtt_ms, now);
+    }
+
+    /// Snapshot every known endpoint, sorted by endpoint text so RPC
+    /// responses are deterministic. Controllers are ticked at `now` first,
+    /// mirroring the engine timer path, so the snapshot reflects the state
+    /// machine as of the read rather than as of the last timer tick.
+    pub(crate) fn snapshot(&self, now: Instant) -> Vec<TitaniumPeerSnapshot> {
+        let mut peers = self.peers.lock();
+        for peer in peers.values_mut() {
+            peer.controller.tick(now);
+        }
+        let mut snapshots: Vec<TitaniumPeerSnapshot> = peers
+            .iter()
+            .map(|(endpoint, peer)| peer.snapshot(*endpoint))
+            .collect();
+        snapshots.sort_by_cached_key(|snapshot| snapshot.endpoint.to_string());
+        snapshots
+    }
+
+    /// Feed one pacing feedback sample into the controller for `endpoint`
+    /// (creating it on first use) and return the updated snapshot.
+    pub(crate) fn report_sample(
+        &self,
+        endpoint: SocketAddr,
+        delivered_bytes: u64,
+        elapsed: Duration,
+        rtt: Option<Duration>,
+        loss_ppm: u32,
+        now: Instant,
+    ) -> TitaniumPeerSnapshot {
+        let mut peers = self.peers.lock();
+        let peer = peers
+            .entry(endpoint)
+            .or_insert_with(|| TitaniumPeer::new(now));
+        peer.report(delivered_bytes, elapsed, rtt, loss_ppm, now);
+        peer.snapshot(endpoint)
     }
 }
 
@@ -501,5 +613,45 @@ mod tests {
             duration_for_bytes(1000, 8_000_000_000),
             Duration::from_micros(1)
         );
+    }
+
+    #[test]
+    fn state_rpc_codes_are_stable() {
+        assert_eq!(TitaniumState::Startup.rpc_code(), 1);
+        assert_eq!(TitaniumState::Drain.rpc_code(), 2);
+        assert_eq!(TitaniumState::ProbeBw.rpc_code(), 3);
+        assert_eq!(TitaniumState::ProbeRtt.rpc_code(), 4);
+    }
+
+    #[test]
+    fn reported_sample_is_fed_to_the_controller_and_snapshotted() {
+        let now = Instant::now();
+        let pacer = TitaniumPacer::new();
+        let endpoint: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+
+        let snapshot = pacer.report_sample(
+            endpoint,
+            4_000_000,
+            Duration::from_secs(1),
+            Some(Duration::from_millis(20)),
+            500_000,
+            now,
+        );
+        assert_eq!(snapshot.endpoint, endpoint);
+        assert!(snapshot.pacing_bps > 0);
+        assert_eq!(snapshot.min_rtt, Some(Duration::from_millis(20)));
+        assert_eq!(snapshot.last_rtt, Some(Duration::from_millis(20)));
+        assert_eq!(snapshot.loss_ppm, 500_000);
+
+        // The same endpoint is still reported on the next snapshot read.
+        let snapshots = pacer.snapshot(now);
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].endpoint, endpoint);
+    }
+
+    #[test]
+    fn snapshot_is_empty_before_any_peer_is_known() {
+        let pacer = TitaniumPacer::new();
+        assert!(pacer.snapshot(Instant::now()).is_empty());
     }
 }

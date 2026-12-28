@@ -14,10 +14,69 @@ message SessionMetadata {
   bytes session_id = 1;
   uint64 created_at_unix_ms = 2;
   uint32 peer_count = 3;
+  // SHA3-256 digest (32 bytes) of the exact UTF-8 bytes of the userspace
+  // configuration string handed to the engine when the tunnel was created.
+  bytes config_hash = 4;
+  // Per-endpoint Titanium pacing state, sorted by endpoint. Empty until the
+  // engine has observed a peer endpoint.
+  repeated TitaniumPeerState titanium_peers = 5;
+}
+
+// Snapshot of one Titanium (BBR-inspired UDP pacer) endpoint controller.
+message TitaniumPeerState {
+  // Peer endpoint in SocketAddr text form, e.g. "192.0.2.1:51820".
+  string endpoint = 1;
+  // Titanium state machine state: 1 = Startup, 2 = Drain, 3 = ProbeBW,
+  // 4 = ProbeRTT. 0 means unknown.
+  uint32 state = 2;
+  // Current pacing rate in bits per second.
+  uint64 pacing_bps = 3;
+  // Bottleneck bandwidth estimate in bits per second.
+  uint64 bottleneck_bps = 4;
+  // Current congestion window in bytes.
+  uint64 cwnd_bytes = 5;
+  // Minimum observed RTT in milliseconds; 0 means no RTT sample yet.
+  uint64 min_rtt_ms = 6;
+  // Most recent RTT sample in milliseconds; 0 means no RTT sample yet.
+  uint64 last_rtt_ms = 7;
+  // Downstream loss estimate in parts per million (1_000_000 = 100%).
+  uint32 loss_ppm = 8;
+  // Index into the ProbeBW pacing-gain cycle.
+  uint32 probe_cycle = 9;
+}
+
+message GetTitaniumStateRequest {}
+
+// Titanium pacing snapshot for every peer endpoint the engine knows about.
+message GetTitaniumStateResponse {
+  repeated TitaniumPeerState peers = 1;
+}
+
+// One pacing feedback sample reported to Titanium. This is the input side of
+// the session RPC: the caller hands Titanium measurements (delivered bytes,
+// elapsed time, RTT, loss) and Titanium folds them into its bandwidth/RTT
+// model exactly like the internally observed awgtun counters do.
+message ReportPacingSampleRequest {
+  // Peer endpoint in SocketAddr text form, e.g. "192.0.2.1:51820".
+  string endpoint = 1;
+  // Bytes delivered since the previous sample for this endpoint.
+  uint64 delivered_bytes = 2;
+  // Time over which delivered_bytes were observed, in milliseconds. Must be
+  // positive when delivered_bytes is positive.
+  uint64 elapsed_ms = 3;
+  // Latest RTT sample in milliseconds; 0 means no RTT sample.
+  uint64 rtt_ms = 4;
+  // Downstream loss in parts per million (values above 1_000_000 clamp).
+  uint32 loss_ppm = 5;
 }
 
 // The service is served by the Rust tunnel engine on an ephemeral IPv4
 // loopback port and is available only while the session is active.
 service SessionService {
   rpc GetSessionMetadata(GetSessionMetadataRequest) returns (SessionMetadata);
+  // Read the Titanium pacing state for every known peer endpoint.
+  rpc GetTitaniumState(GetTitaniumStateRequest) returns (GetTitaniumStateResponse);
+  // Feed one pacing feedback sample into Titanium and read back the updated
+  // state of that endpoint's controller.
+  rpc ReportPacingSample(ReportPacingSampleRequest) returns (TitaniumPeerState);
 }

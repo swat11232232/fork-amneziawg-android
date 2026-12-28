@@ -1,5 +1,6 @@
 use awgtun::amnezia::{Amnezia3Config, U32Range};
 use awgtun::serialization::KeyBytes;
+use sha3::{Digest, Sha3_256};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -73,6 +74,25 @@ pub(crate) struct ParsedConfig {
     pub(crate) listen_port: u16,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
+}
+
+/// SHA3-256 digest of a tunnel configuration.
+///
+/// The hashed input is the exact UTF-8 byte sequence of the configuration
+/// text as handed to the engine (the UAPI-format settings string). Hashing
+/// the bytes as received keeps the digest a faithful fingerprint of what was
+/// actually applied: two configurations that differ anywhere - including
+/// whitespace - produce different digests, and identical inputs always
+/// produce the same digest. The digest is a fingerprint for session
+/// bookkeeping only; it is never used as key material.
+pub(crate) fn hash_config_sha3_256(config: &str) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(config.as_bytes());
+    let digest = hasher.finalize();
+
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(&digest[..]);
+    hash
 }
 
 fn parse_key(value: &str) -> Result<[u8; 32], String> {
@@ -340,5 +360,35 @@ mod tests {
             "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nendpoint=vpn.example:51820\n"
         );
         assert!(parse_userspace_config(&config).is_err());
+    }
+
+    fn decode_hex(input: &str) -> [u8; 32] {
+        let mut output = [0u8; 32];
+        for (index, byte) in output.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&input[index * 2..index * 2 + 2], 16).unwrap();
+        }
+        output
+    }
+
+    #[test]
+    fn config_hash_matches_published_sha3_256_vectors() {
+        // FIPS 202 SHA3-256 test vectors, independent of this crate.
+        assert_eq!(
+            hash_config_sha3_256(""),
+            decode_hex("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a")
+        );
+        assert_eq!(
+            hash_config_sha3_256("abc"),
+            decode_hex("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
+        );
+    }
+
+    #[test]
+    fn config_hash_is_deterministic_and_sensitive_to_every_byte() {
+        let config = format!("private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\n");
+        let other = format!("private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}");
+        assert_eq!(hash_config_sha3_256(&config), hash_config_sha3_256(&config));
+        assert_ne!(hash_config_sha3_256(&config), hash_config_sha3_256(&other));
+        assert_ne!(hash_config_sha3_256(&config), [0u8; 32]);
     }
 }
