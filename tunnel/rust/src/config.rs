@@ -1,5 +1,6 @@
 use awgtun::amnezia::{Amnezia3Config, U32Range};
 use awgtun::serialization::KeyBytes;
+use sha3::{Digest, Sha3_256};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -73,6 +74,22 @@ pub(crate) struct ParsedConfig {
     pub(crate) listen_port: u16,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
+    /// SHA3-256 of the exact userspace config string this struct was parsed
+    /// from. Used as a configuration fingerprint for the active session;
+    /// because the input contains key material, only the digest ever leaves
+    /// the engine (via session metadata), never the config itself.
+    pub(crate) config_sha3_256: [u8; 32],
+}
+
+/// Compute the SHA3-256 digest (FIPS 202) of `data` with the RustCrypto
+/// `sha3` crate.
+pub(crate) fn sha3_256(data: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha3_256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
+    let mut output = [0u8; 32];
+    output.copy_from_slice(&digest);
+    output
 }
 
 fn parse_key(value: &str) -> Result<[u8; 32], String> {
@@ -233,6 +250,7 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
         listen_port,
         amnezia,
         peers,
+        config_sha3_256: sha3_256(input.as_bytes()),
     })
 }
 
@@ -256,6 +274,36 @@ mod tests {
 
     const PRIVATE_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
     const SECOND_PUBLIC_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000002";
+
+    fn to_hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    #[test]
+    fn sha3_256_matches_published_test_vectors() {
+        // FIPS 202 vectors, as documented by the RustCrypto `sha3` crate.
+        assert_eq!(
+            to_hex(&sha3_256(b"")),
+            "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a"
+        );
+        assert_eq!(
+            to_hex(&sha3_256(b"abc")),
+            "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"
+        );
+    }
+
+    #[test]
+    fn parsed_config_hash_is_sha3_of_the_exact_input_and_changes_with_it() {
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nmtu=1280\npublic_key={PRIVATE_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let parsed = parse_userspace_config(&config).expect("valid UAPI settings");
+        assert_eq!(parsed.config_sha3_256, sha3_256(config.as_bytes()));
+
+        let changed = config.replace("mtu=1280", "mtu=1400");
+        let reparsed = parse_userspace_config(&changed).expect("valid UAPI settings");
+        assert_ne!(reparsed.config_sha3_256, parsed.config_sha3_256);
+    }
 
     #[test]
     fn parses_interface_and_multiple_peer_blocks() {

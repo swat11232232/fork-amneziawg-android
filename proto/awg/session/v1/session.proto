@@ -14,10 +14,54 @@ message SessionMetadata {
   bytes session_id = 1;
   uint64 created_at_unix_ms = 2;
   uint32 peer_count = 3;
+  // SHA3-256 (32 bytes) of the exact userspace config string the tunnel
+  // engine was started with, hashed with the RustCrypto `sha3` crate.
+  // This is a fingerprint of the configuration only; the configuration
+  // itself, which contains key material, is never sent over RPC.
+  bytes config_sha3_256 = 4;
+}
+
+// Per-peer feedback consumed by the Titanium UDP pacer.
+//
+// The Rust engine publishes raw awgtun counters (cumulative received bytes,
+// handshake RTT estimate, downstream loss estimate) into the feed backing
+// this RPC; delivered_bytes/elapsed_ms are derived server-side as the delta
+// since the previous GetPeerPacingStats call for the same peer. The first
+// call for a peer therefore reports delivered_bytes = elapsed_ms = 0 and
+// only establishes the baseline. The intended periodic consumer is the
+// in-engine Titanium poller (once per engine timer tick); other clients may
+// read the same endpoint, which advances the baseline they share.
+message GetPeerPacingStatsRequest {}
+
+message PeerPacingStats {
+  // Textual IP address of the peer's current endpoint.
+  string endpoint_ip = 1;
+  uint32 endpoint_port = 2;
+  // Thirty-two-byte peer public key. Stable across endpoint roaming and
+  // used server-side to key the delivered/elapsed baseline.
+  bytes public_key = 3;
+  // Cumulative received (decapsulated) bytes reported by awgtun.
+  uint64 rx_bytes = 4;
+  // rx_bytes delta since the previous GetPeerPacingStats call.
+  uint64 delivered_bytes = 5;
+  // Milliseconds since the previous GetPeerPacingStats call (0 on the
+  // first call for this peer).
+  uint64 elapsed_ms = 6;
+  // Latest handshake RTT estimate in milliseconds. Absent until the first
+  // handshake completes.
+  optional uint32 rtt_ms = 7;
+  // Downstream loss estimate reported by awgtun, in the range 0.0..=1.0.
+  float loss = 8;
+}
+
+message GetPeerPacingStatsResponse {
+  repeated PeerPacingStats peers = 1;
+  uint64 sampled_at_unix_ms = 2;
 }
 
 // The service is served by the Rust tunnel engine on an ephemeral IPv4
 // loopback port and is available only while the session is active.
 service SessionService {
   rpc GetSessionMetadata(GetSessionMetadataRequest) returns (SessionMetadata);
+  rpc GetPeerPacingStats(GetPeerPacingStatsRequest) returns (GetPeerPacingStatsResponse);
 }

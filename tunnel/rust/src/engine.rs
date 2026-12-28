@@ -1,6 +1,7 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::proto::awg::session::v1::SessionServiceClient;
+use crate::rpc::{pacing_client, PacingFeed, RawPacingSample, SessionRpcServer};
 use crate::titanium::TitaniumPacer;
-use crate::rpc::SessionRpcServer;
 use crate::session::SessionMetadata;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
@@ -8,6 +9,7 @@ use awgtun::noise::rate_limiter::RateLimiter;
 use awgtun::noise::{Packet, PacketClassifier, Tunn, TunnResult};
 use awgtun::x25519::{PublicKey, StaticSecret};
 use bytes::{Bytes, BytesMut};
+use connectrpc::client::HttpClient;
 use parking_lot::Mutex;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
@@ -83,11 +85,16 @@ pub(crate) struct EngineRecord {
     session: Arc<Mutex<Option<SessionMetadata>>>,
     rpc_server: Mutex<Option<SessionRpcServer>>,
     rpc_port: AtomicI32,
+    config_sha3_256: [u8; 32],
+    // Latest raw awgtun counters backing the GetPeerPacingStats RPC that
+    // feeds Titanium. Published by the engine timer, read by the RPC handler.
+    pacing_feed: Arc<PacingFeed>,
 }
 
 impl EngineRecord {
     fn new(tun_fd: OwnedFd, userspace_config: &str) -> Result<Self, String> {
         let mut parsed = parse_userspace_config(userspace_config)?;
+        let config_sha3_256 = parsed.config_sha3_256;
         let private_key = StaticSecret::from(parsed.private_key);
         parsed.private_key.zeroize();
         validate_buffer_requirements(&parsed.amnezia)?;
@@ -189,6 +196,8 @@ impl EngineRecord {
             session: Arc::new(Mutex::new(None)),
             rpc_server: Mutex::new(None),
             rpc_port: AtomicI32::new(-1),
+            config_sha3_256,
+            pacing_feed: Arc::new(PacingFeed::new()),
         })
     }
 
@@ -207,7 +216,8 @@ impl EngineRecord {
         let udp6 = self.udp6.lock().take();
 
         let peer_count = self.state.lock().peers.len();
-        *self.session.lock() = Some(SessionMetadata::new(peer_count));
+        *self.session.lock() =
+            Some(SessionMetadata::new(peer_count, self.config_sha3_256));
 
         let runtime = match RuntimeBuilder::new_multi_thread()
             .worker_threads(2)
@@ -220,6 +230,24 @@ impl EngineRecord {
                 return false;
             }
         };
+
+        // Bind the session RPC listener before spawning the engine: the
+        // engine's Titanium poller is pointed at this port from its first
+        // timer tick, and the port is only published once startup succeeds.
+        let rpc_server = match runtime.block_on(SessionRpcServer::bind(
+            Arc::clone(&self.session),
+            Arc::clone(&self.pacing_feed),
+        )) {
+            Ok(server) => server,
+            Err(error) => {
+                eprintln!("[awg-rust] failed to start the session RPC server: {error}");
+                runtime.shutdown_timeout(Duration::from_secs(2));
+                self.session.lock().take();
+                return false;
+            }
+        };
+        let rpc_port = rpc_server.port();
+
         let (stop, receiver) = watch::channel(false);
         let (startup_tx, startup_rx) = oneshot::channel();
         let task = runtime.spawn(run_engine(
@@ -228,6 +256,8 @@ impl EngineRecord {
             udp4,
             udp6,
             receiver,
+            rpc_port,
+            Arc::clone(&self.pacing_feed),
             startup_tx,
         ));
 
@@ -235,6 +265,7 @@ impl EngineRecord {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 eprintln!("[awg-rust] failed to start tunnel engine: {error}");
+                let _ = runtime.block_on(rpc_server.shutdown());
                 let _ = runtime.block_on(task);
                 runtime.shutdown_timeout(Duration::from_secs(2));
                 self.session.lock().take();
@@ -242,24 +273,13 @@ impl EngineRecord {
             }
             Err(error) => {
                 eprintln!("[awg-rust] tunnel engine exited during startup: {error}");
+                let _ = runtime.block_on(rpc_server.shutdown());
                 let _ = runtime.block_on(task);
                 runtime.shutdown_timeout(Duration::from_secs(2));
                 self.session.lock().take();
                 return false;
             }
         }
-
-        let rpc_server = match runtime.block_on(SessionRpcServer::bind(Arc::clone(&self.session))) {
-            Ok(server) => server,
-            Err(error) => {
-                eprintln!("[awg-rust] failed to start the session RPC server: {error}");
-                let _ = stop.send(true);
-                let _ = runtime.block_on(task);
-                runtime.shutdown_timeout(Duration::from_secs(2));
-                self.session.lock().take();
-                return false;
-            }
-        };
         self.rpc_port
             .store(i32::from(rpc_server.port()), Ordering::Release);
         *self.rpc_server.lock() = Some(rpc_server);
@@ -437,6 +457,10 @@ struct SocketSet {
     v6: Option<Arc<UdpSocket>>,
     amnezia: Amnezia3Config,
     titanium: Arc<TitaniumPacer>,
+    pacing_feed: Arc<PacingFeed>,
+    // Loopback client for this process's own SessionService; Titanium polls
+    // its pacing feedback through it on every timer tick.
+    rpc_client: Option<SessionServiceClient<HttpClient>>,
 }
 
 impl SocketSet {
@@ -455,6 +479,8 @@ async fn run_engine(
     udp4_std: StdUdpSocket,
     udp6_std: Option<StdUdpSocket>,
     mut stop: watch::Receiver<bool>,
+    rpc_port: u16,
+    pacing_feed: Arc<PacingFeed>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
     let tun = match register_tun(tun_fd) {
@@ -492,6 +518,8 @@ async fn run_engine(
         v6: udp6,
         amnezia,
         titanium: Arc::new(TitaniumPacer::new()),
+        pacing_feed,
+        rpc_client: pacing_client(rpc_port),
     };
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
@@ -616,6 +644,12 @@ async fn tunnel_timers(
         sockets.titanium.tick(Instant::now());
         let packets = update_timers(&state, &sockets, &mut output[..]);
         send_network_packets(&sockets, packets).await;
+
+        // Titanium's pacing feedback arrives through the loopback RPC
+        // endpoint fed by update_timers above, not by direct stats() calls.
+        if let Some(client) = &sockets.rpc_client {
+            sockets.titanium.poll_rpc(client).await;
+        }
     }
 }
 
@@ -906,18 +940,24 @@ fn update_timers(
     let mut state = state.lock();
     state.rate_limiter.reset_count();
     let mut packets = Vec::new();
-    let now = Instant::now();
+    let mut pacing_samples = Vec::with_capacity(state.peers.len());
 
     for peer in &mut state.peers {
         let endpoint = peer.endpoint;
         // awgtun exposes handshake RTT, downstream loss, and received-byte
-        // counters. They provide feedback without inventing UDP ACKs or
-        // changing the AmneziaWG wire format.
+        // counters. They provide pacing feedback without inventing UDP ACKs
+        // or changing the AmneziaWG wire format. Publish them into the
+        // feed backing GetPeerPacingStats; Titanium reads them back through
+        // that RPC endpoint instead of consuming them here directly.
         let (_, _, rx_bytes, loss, rtt) = peer.tunnel.stats();
         if let Some(endpoint) = endpoint {
-            sockets
-                .titanium
-                .observe_peer(endpoint, rx_bytes, loss, rtt, now);
+            pacing_samples.push(RawPacingSample {
+                public_key: peer.public_key,
+                endpoint,
+                rx_bytes: rx_bytes as u64,
+                loss,
+                rtt_ms: rtt,
+            });
         }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
             let packet = Bytes::copy_from_slice(packet);
@@ -927,6 +967,7 @@ fn update_timers(
         }
     }
 
+    sockets.pacing_feed.publish(pacing_samples);
     packets
 }
 

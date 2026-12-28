@@ -21,6 +21,7 @@ import org.amnezia.awg.backend.RustBackend
 import org.amnezia.awg.backend.Statistics
 import org.amnezia.awg.backend.StatusCallback
 import org.amnezia.awg.backend.Tunnel
+import org.amnezia.awg.rpc.PeerPacingStats
 import org.amnezia.awg.rpc.SessionMetadata
 import org.amnezia.awg.configStore.ConfigStore
 import org.amnezia.awg.databinding.ObservableSortedKeyedArrayList
@@ -64,6 +65,25 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         return withContext(Dispatchers.IO) {
             try {
                 client.getSessionMetadata()
+            } finally {
+                client.close()
+            }
+        }
+    }
+
+    /**
+     * Fetch the active userspace tunnel's per-peer pacing feedback over the local ConnectRPC
+     * service (the same data the Rust Titanium pacer consumes). Returns null when the tunnel
+     * is down or uses the kernel backend. Note that delivered/elapsed are measured since the
+     * previous call: the engine's Titanium poller calls this endpoint every timer tick, so
+     * Android-side reads observe the baseline it shares with that poller.
+     */
+    suspend fun getPeerPacingStats(tunnel: ObservableTunnel): List<PeerPacingStats>? {
+        val backend = getBackend() as? RustBackend ?: return null
+        val client = backend.createSessionRpcClient(tunnel) ?: return null
+        return withContext(Dispatchers.IO) {
+            try {
+                client.getPeerPacingStats()
             } finally {
                 client.close()
             }
