@@ -165,24 +165,31 @@ jobs:
             raise SystemExit(0)
 
         lines = log_path.read_text(errors="replace").splitlines()
+        # The Kotlin compiler reports errors as "e: file:///.../File.kt:line:col: ..."
+        # BEFORE the FAILURE block, so taking only the FAILURE section (the
+        # previous behaviour) hides the actual cause behind a generic
+        # "Compilation error. See log for more details". Prefer compiler
+        # error lines, then fall back to the FAILURE section (kept contiguous
+        # for protoc/codegen errors, which don't use a standard prefix).
+        compiler_pattern = re.compile(r"^e:\s")
+        diagnostics = [line.strip() for line in lines if compiler_pattern.search(line)]
         failure_index = next(
             (index for index, line in enumerate(lines) if line.startswith("FAILURE:")),
             None,
         )
         if failure_index is not None:
-            # Keep the failure section contiguous: protoc/codegen errors don't
-            # always use a standard "error:" prefix, and generic Gradle task
-            # lines can otherwise crowd the useful cause out of annotations.
-            diagnostics = lines[failure_index:failure_index + 40]
-        else:
+            diagnostics += lines[failure_index:failure_index + 10]
+        if not diagnostics:
             pattern = re.compile(
                 r"(?i)(error|exception|failed|could not|not found|protoc|stderr)"
             )
             diagnostics = [line.strip() for line in lines if pattern.search(line)][-40:]
-            if not diagnostics:
-                diagnostics = lines[-40:]
+        if not diagnostics:
+            diagnostics = lines[-40:]
         for line in diagnostics[:40]:
             message = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            # Shorten runner-absolute file URLs to repo-relative paths.
+            message = re.sub(r"file:///home/runner/work/[^/]+/[^/]+/", "", message)
             print(f"::error title=Android build diagnostic::{message}")
         PY
 
