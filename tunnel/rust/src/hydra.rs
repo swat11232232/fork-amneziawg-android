@@ -27,9 +27,11 @@
 //! |-------------------------------------|----------------------|
 //! | Connection identified by connection ID, survives address change (§2) | "Connection" is the peer association keyed by its current UDP endpoint; endpoint roaming creates a fresh connection state |
 //! | Stream ID low two bits: initiator + directionality (Table 1, §2) | [`StreamId`] uses the same encoding: local (client) bidirectional data streams `0x…0`, the single local unidirectional control stream `0x…2` |
-//! | One critical control stream per connection; SETTINGS must be its first frame (RFC 9114 §6.2.1) | One control stream per connection carrying handshake/cookie datagrams; it bypasses pacing and data credit so a paced backlog can never delay a handshake |
+//! | One critical control stream per connection; SETTINGS must be its first frame (RFC 9114 §6.2.1) | One control stream per connection carrying handshake/cookie datagrams; it bypasses pacing and data credit so a paced backlog can never delay a handshake — but consecutive control selections are bounded ([`HydraConfig::max_control_burst`]) so a control flood cannot starve data forever |
 //! | Per-stream + connection flow control: receiver advertises absolute byte limits, sender must not exceed either (RFC 9000 §4) | Per-stream + per-connection credit windows limit how much of one stream/connection may be selected in a round; neither limit is peer-negotiated (see below) |
 //! | `MAX_STREAMS`: a bound on concurrently open streams (§2.1, §19.11) | [`HydraConfig::max_data_streams_per_connection`] bounds opened data streams; HTTP/3 expects at least 100 concurrent request streams (RFC 9114 §2.2), HYDRA defaults to 128 |
+//! | Extensible Priorities (RFC 9218): urgency 0–7 (default 3) and an incremental flag; non-incremental responses are served whole, serially | [`StreamPriority`] on explicitly opened data streams: lowest urgency first, non-incremental before incremental within an urgency, non-incremental streams drain serially, incremental streams round-robin |
+//! | Hierarchical scheduling: a connection's share must not grow merely because it opened more streams | Two-level selection — connections round-robin first, streams within a connection second — so stream count buys no extra share |
 //! | Congestion control is connection-wide, shared by all streams (RFC 9114 §2) | Titanium remains the per-connection (per-endpoint) pacer/congestion controller; HYDRA only decides *which stream's* datagram goes next |
 //! | Streams are ordered byte streams; data may be split across packets | HYDRA streams carry whole datagrams (the RFC 9221 unreliable-datagram shape, not the RFC 9000 STREAM shape): per-stream order is preserved, datagrams are never fragmented, and credit is charged for the whole datagram |
 //!
@@ -50,6 +52,36 @@
 //! dropped for lack of credit. A single datagram larger than a window is
 //! always allowed through (datagrams are atomic; refusing it would deadlock
 //! the round refill).
+//!
+//! ## Scheduling: hierarchy, priorities, bounded control
+//!
+//! Selection (`next_packet`) is two-level and allocation-free. First,
+//! connections are served round-robin; only then is a stream chosen inside
+//! the selected connection. A flat stream-level round-robin would let a
+//! connection that opened 128 streams take 128x the share of a connection
+//! with one stream — the hierarchical form (the same reason HTTP/2 had a
+//! priority tree and RFC 9218 replaced it with absolute urgencies) makes
+//! stream count irrelevant to a connection's share. Inside a connection,
+//! streams are ordered by [`StreamPriority`]: lowest urgency first;
+//! within one urgency, non-incremental streams are served serially (kept
+//! current until they drain or block — RFC 9218 §4.2's reasoning: a
+//! response that cannot be processed incrementally gains nothing from
+//! concurrency), incremental streams round-robin. The engine today puts
+//! all transport datagrams on the default-priority stream; explicit
+//! priorities are the classification hook for per-stream enqueue.
+//!
+//! The control stream keeps its bypass of pacing and credit, but its
+//! strict priority is bounded: after `max_control_burst` consecutive
+//! control selections, pending (non-parked) data goes next. Parked or
+//! absent data never blocks control — a handshake behind a paced backlog
+//! is still served immediately.
+//!
+//! Windows are deliberately *not* auto-tuned the way QUIC receive windows
+//! are. QUIC autotuning grows the window when updates arrive faster than
+//! ~2 RTTs, because a window smaller than the bandwidth-delay product caps
+//! throughput [quic-go flow control]. HYDRA credit caps nothing: refill at
+//! a round boundary is instant and local, so a bigger window would only
+//! coarsen fairness granularity, never raise throughput.
 //!
 //! ## Parking instead of sleeping: why HYDRA exists
 //!
@@ -98,6 +130,42 @@ pub(crate) enum StreamKind {
     /// Ordinary AmneziaWG transport datagrams: paced by Titanium, charged
     /// against stream/connection credit, round-robin multiplexed.
     Data,
+}
+
+/// RFC 9218-style priority of a data stream: an urgency in `0..=7`
+/// (0 most urgent, default 3) and an incremental flag. Within one urgency,
+/// non-incremental streams are served before incremental ones and drain
+/// serially; incremental streams are served round-robin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamPriority {
+    pub urgency: u8,
+    pub incremental: bool,
+}
+
+impl StreamPriority {
+    /// The RFC 9218 default: urgency 3, non-incremental.
+    pub(crate) const DEFAULT: Self = Self::new(3, false);
+    /// The control stream's class: most urgent, non-incremental.
+    pub(crate) const CONTROL: Self = Self::new(0, false);
+
+    pub(crate) const fn new(urgency: u8, incremental: bool) -> Self {
+        Self {
+            urgency: if urgency > 7 { 7 } else { urgency },
+            incremental,
+        }
+    }
+
+    /// Ordering class: lower urgency first, non-incremental before
+    /// incremental at the same urgency.
+    const fn class(self) -> (u8, bool) {
+        (self.urgency, self.incremental)
+    }
+}
+
+impl Default for StreamPriority {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// QUIC-style stream identifier (RFC 9000 §2, Table 1).
@@ -186,6 +254,11 @@ pub(crate) struct HydraConfig {
     /// Per-connection credit window in bytes, charged across all of the
     /// connection's data streams (the `MAX_DATA` analogue).
     pub connection_window_bytes: u64,
+    /// Maximum number of consecutive control-stream selections before
+    /// pending data is served next. Bounds control priority so a control
+    /// flood cannot starve data indefinitely; parked/absent data still
+    /// never delays control.
+    pub max_control_burst: usize,
 }
 
 impl Default for HydraConfig {
@@ -199,6 +272,10 @@ impl Default for HydraConfig {
             // throughput.
             stream_window_bytes: 256 * 1024,
             connection_window_bytes: 1024 * 1024,
+            // Handshakes are one or two datagrams per connection per
+            // wake-up in practice; 8 leaves generous headroom while still
+            // guaranteeing data its turn after a bounded control run.
+            max_control_burst: 8,
         }
     }
 }
@@ -228,6 +305,7 @@ struct QueuedDatagram {
 #[derive(Debug)]
 struct StreamState {
     id: StreamId,
+    priority: StreamPriority,
     queue: VecDeque<QueuedDatagram>,
     /// Remaining credit in the current round (data streams only; the
     /// control stream is never charged).
@@ -243,9 +321,10 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(id: StreamId, window: u64) -> Self {
+    fn new(id: StreamId, window: u64, priority: StreamPriority) -> Self {
         Self {
             id,
+            priority,
             queue: VecDeque::new(),
             credit: window,
             window,
@@ -261,6 +340,25 @@ impl StreamState {
     fn front_len(&self) -> Option<u64> {
         self.queue.front().map(|datagram| datagram.bytes.len() as u64)
     }
+
+    /// Whether the head datagram may be selected at `now`: queue non-empty,
+    /// not parked, and both credits cover the whole datagram. A datagram
+    /// larger than a window is selectable anyway — datagrams are atomic,
+    /// and refusing it would make the credit-refill round spin forever.
+    fn is_selectable(
+        &self,
+        connection_credit: u64,
+        connection_window: u64,
+        now: Instant,
+    ) -> bool {
+        match self.front_len() {
+            Some(len) if !self.is_parked(now) => {
+                let oversized = len > self.window || len > connection_window;
+                oversized || (self.credit >= len && connection_credit >= len)
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -274,28 +372,48 @@ struct ConnectionState {
     connection_credit: u64,
     connection_window: u64,
     connection_send_offset: u64,
+    /// Round-robin cursor over `data_streams` for incremental streams and
+    /// for the first selection of a non-incremental one. Stored unreduced;
+    /// reduced modulo the stream count on each selection.
+    next_stream: usize,
+    /// Data stream index of the non-incremental stream currently being
+    /// drained serially, if any. Cleared when an incremental stream is
+    /// served; a stale index is harmless because selectability and
+    /// priority class are rechecked on every selection.
+    current_stream: Option<usize>,
 }
 
 impl ConnectionState {
     fn new(endpoint: SocketAddr, config: HydraConfig) -> Self {
         Self {
             endpoint,
-            control: StreamState::new(StreamId::CONTROL_STREAM, config.stream_window_bytes),
+            control: StreamState::new(
+                StreamId::CONTROL_STREAM,
+                config.stream_window_bytes,
+                StreamPriority::CONTROL,
+            ),
             data_streams: Vec::new(),
             next_data_sequence: 0,
             connection_credit: config.connection_window_bytes,
             connection_window: config.connection_window_bytes,
             connection_send_offset: 0,
+            next_stream: 0,
+            current_stream: None,
         }
     }
 
-    fn open_data_stream(&mut self, max_streams: usize, stream_window: u64) -> Option<StreamId> {
+    fn open_data_stream(
+        &mut self,
+        max_streams: usize,
+        stream_window: u64,
+        priority: StreamPriority,
+    ) -> Option<StreamId> {
         if self.data_streams.len() >= max_streams {
             return None;
         }
         let id = StreamId::client_bidirectional(self.next_data_sequence);
         self.next_data_sequence += 1;
-        self.data_streams.push(StreamState::new(id, stream_window));
+        self.data_streams.push(StreamState::new(id, stream_window, priority));
         Some(id)
     }
 
@@ -303,27 +421,44 @@ impl ConnectionState {
         if self.data_streams.is_empty() {
             // `HydraMux::new` clamps `max_streams` to at least 1, so opening
             // the first stream cannot fail.
-            let _ = self.open_data_stream(max_streams, stream_window);
+            let _ = self.open_data_stream(max_streams, stream_window, StreamPriority::DEFAULT);
         }
         &mut self.data_streams[0]
     }
 }
 
-/// The HYDRA multiplexing scheduler: per-connection streams with per-stream
-/// and per-connection credit, a control stream that always goes first, and
-/// data streams served round-robin. Pure scheduling — it performs no I/O
-/// and never sleeps; the caller (`engine::send_network_packets`) owns the
-/// sockets and the sleeping.
+/// Counters describing what a mux has done since construction, for tests
+/// and diagnostics. `selected_*` counts every selection — including a
+/// datagram that was selected, deferred (parked), and selected again.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HydraStats {
+    pub selected_packets: u64,
+    pub selected_bytes: u64,
+    pub deferred_packets: u64,
+    pub credit_refills: u64,
+}
+
+/// The HYDRA multiplexing scheduler: hierarchical selection (connections
+/// round-robin first, streams by priority/class within a connection),
+/// per-stream and per-connection credit, and a control stream whose
+/// strict priority is bounded by `max_control_burst`. Pure scheduling —
+/// it performs no I/O and never sleeps; the caller
+/// (`engine::send_network_packets`) owns the sockets and the sleeping.
 pub(crate) struct HydraMux {
     config: HydraConfig,
     /// Connections in first-seen order, so scheduling order is
     /// deterministic (a `HashMap` alone would make it run-dependent).
     connections: Vec<ConnectionState>,
     connection_index: HashMap<SocketAddr, usize>,
-    /// Flat index into (connection, data stream) pairs where the next
-    /// round-robin scan starts. Stored unreduced; reduced modulo the
-    /// current stream count on each selection.
-    data_cursor: usize,
+    /// Connection index where the next hierarchical scan starts. Stored
+    /// unreduced; reduced modulo the connection count on each selection.
+    next_connection: usize,
+    /// Consecutive control selections since the last data selection.
+    control_burst: usize,
+    selected_packets: u64,
+    selected_bytes: u64,
+    deferred_packets: u64,
+    credit_refills: u64,
 }
 
 impl HydraMux {
@@ -336,11 +471,17 @@ impl HydraMux {
         config.max_data_streams_per_connection = config.max_data_streams_per_connection.max(1);
         config.stream_window_bytes = config.stream_window_bytes.max(1);
         config.connection_window_bytes = config.connection_window_bytes.max(1);
+        config.max_control_burst = config.max_control_burst.max(1);
         Self {
             config,
             connections: Vec::new(),
             connection_index: HashMap::new(),
-            data_cursor: 0,
+            next_connection: 0,
+            control_burst: 0,
+            selected_packets: 0,
+            selected_bytes: 0,
+            deferred_packets: 0,
+            credit_refills: 0,
         }
     }
 
@@ -367,12 +508,25 @@ impl HydraMux {
     // yet, and the tests exercise it.
     #[allow(dead_code)]
     pub(crate) fn open_data_stream(&mut self, endpoint: SocketAddr) -> Option<StreamId> {
+        self.open_data_stream_with_priority(endpoint, StreamPriority::DEFAULT)
+    }
+
+    /// Open a data stream with an explicit RFC 9218-style priority.
+    /// Same `MAX_STREAMS`-style limit as [`HydraMux::open_data_stream`].
+    /// The engine's default stream uses [`StreamPriority::DEFAULT`]; this
+    /// is the classification hook for per-stream enqueue.
+    #[allow(dead_code)]
+    pub(crate) fn open_data_stream_with_priority(
+        &mut self,
+        endpoint: SocketAddr,
+        priority: StreamPriority,
+    ) -> Option<StreamId> {
         let (max_streams, window) = (
             self.config.max_data_streams_per_connection,
             self.config.stream_window_bytes,
         );
         self.connection_or_insert(endpoint)
-            .open_data_stream(max_streams, window)
+            .open_data_stream(max_streams, window, priority)
     }
 
     /// Enqueue a datagram on its default stream: the connection's single
@@ -460,16 +614,61 @@ impl HydraMux {
 
     /// Select the next datagram to send at `now`.
     ///
-    /// Control datagrams are served before all data (a handshake must never
-    /// wait behind a paced backlog). Data streams are served round-robin
-    /// across connections and streams, skipping empty streams, streams
-    /// parked until after `now`, and streams blocked by stream or
-    /// connection credit; when every non-parked stream is credit-blocked a
-    /// credit round boundary refills the windows and selection retries, so
-    /// credit never deadlocks the mux. Returns `None` when the mux is empty
-    /// or every queued stream is parked — [`HydraMux::earliest_wakeup`]
-    /// then says when to call again.
+    /// Control datagrams are served before data — a handshake must never
+    /// wait behind a paced backlog — but the run is bounded: after
+    /// `max_control_burst` consecutive control selections, pending
+    /// (non-parked) data is served next, so control cannot starve data
+    /// indefinitely. Parked or absent data never delays control.
+    ///
+    /// Data selection is hierarchical: connections round-robin first, then
+    /// streams inside the connection by priority class (see
+    /// `select_from_connection`), skipping empty, parked, and
+    /// credit-blocked streams; when every non-parked stream is
+    /// credit-blocked a credit round boundary refills the windows and
+    /// selection retries, so credit never deadlocks the mux. Returns
+    /// `None` when the mux is empty or every queued stream is parked —
+    /// [`HydraMux::earliest_wakeup`] then says when to call again.
     pub(crate) fn next_packet(&mut self, now: Instant) -> Option<QueuedPacket> {
+        if self.control_burst < self.config.max_control_burst || !self.has_pending_data(now) {
+            if let Some(packet) = self.take_control_packet() {
+                self.control_burst += 1;
+                self.record_selection(&packet);
+                return Some(packet);
+            }
+        }
+
+        loop {
+            if let Some(packet) = self.next_data_packet(now) {
+                self.control_burst = 0;
+                self.record_selection(&packet);
+                return Some(packet);
+            }
+            if self.credit_blocked_exists(now) {
+                self.refill_credit_round();
+                continue;
+            }
+            break;
+        }
+
+        // No data is selectable (empty, or every queued stream parked for
+        // pacing): control still bypasses, as it always has.
+        if let Some(packet) = self.take_control_packet() {
+            self.control_burst += 1;
+            self.record_selection(&packet);
+            return Some(packet);
+        }
+        None
+    }
+
+    fn record_selection(&mut self, packet: &QueuedPacket) {
+        self.selected_packets += 1;
+        self.selected_bytes += packet.bytes.len() as u64;
+    }
+
+    /// Pop the head control datagram of the first connection (in
+    /// first-seen order) that has one, charging only the connection
+    /// offset — control is never charged against data credit.
+    fn take_control_packet(&mut self) -> Option<QueuedPacket> {
         for connection in &mut self.connections {
             if let Some(datagram) = connection.control.queue.pop_front() {
                 let len = datagram.bytes.len() as u64;
@@ -484,82 +683,146 @@ impl HydraMux {
                 });
             }
         }
-
-        loop {
-            if let Some(packet) = self.next_data_packet(now) {
-                return Some(packet);
-            }
-            if self.credit_blocked_exists(now) {
-                self.refill_credit_round();
-                continue;
-            }
-            return None;
-        }
+        None
     }
 
-    /// One round-robin selection pass over the data streams. Shares nothing
-    /// with the control path above except the mux state it mutates.
+    /// Whether any data stream has a queued, non-parked datagram. Credit
+    /// state is ignored on purpose: a credit-blocked stream becomes
+    /// selectable at the next internal refill round, with no time passing,
+    /// so it counts as pending for the control-burst bound.
+    fn has_pending_data(&self, now: Instant) -> bool {
+        self.connections
+            .iter()
+            .flat_map(|connection| connection.data_streams.iter())
+            .any(|stream| !stream.queue.is_empty() && !stream.is_parked(now))
+    }
+
+    /// Hierarchical selection: connections round-robin (fair per
+    /// connection, regardless of how many streams each opened), then
+    /// `select_from_connection` inside the chosen connection. Cursor
+    /// indices only — no per-selection allocation.
     fn next_data_packet(&mut self, now: Instant) -> Option<QueuedPacket> {
-        // Flat (connection, stream) pairs in deterministic insertion order.
-        let mut keys: Vec<(usize, usize)> = Vec::new();
-        for (connection_index, connection) in self.connections.iter().enumerate() {
-            for stream_index in 0..connection.data_streams.len() {
-                keys.push((connection_index, stream_index));
+        let connection_count = self.connections.len();
+        if connection_count == 0 {
+            return None;
+        }
+        for step in 0..connection_count {
+            let connection_index = (self.next_connection + step) % connection_count;
+            if let Some(packet) = self.select_from_connection(connection_index, now) {
+                self.next_connection = connection_index + 1;
+                return Some(packet);
             }
         }
-        if keys.is_empty() {
+        None
+    }
+
+    /// Select one datagram inside a connection: the best priority class
+    /// among selectable streams wins (lowest urgency; non-incremental
+    /// before incremental). A non-incremental stream at the best class is
+    /// kept current and drained serially until it empties or blocks;
+    /// incremental streams are served round-robin.
+    fn select_from_connection(
+        &mut self,
+        connection_index: usize,
+        now: Instant,
+    ) -> Option<QueuedPacket> {
+        let stream_count = self.connections[connection_index].data_streams.len();
+        if stream_count == 0 {
             return None;
         }
 
-        let start = self.data_cursor % keys.len();
-        for step in 0..keys.len() {
-            let flat = (start + step) % keys.len();
-            let (connection_index, stream_index) = keys[flat];
+        let best = {
+            let connection = &self.connections[connection_index];
+            connection
+                .data_streams
+                .iter()
+                .filter(|stream| {
+                    stream.is_selectable(
+                        connection.connection_credit,
+                        connection.connection_window,
+                        now,
+                    )
+                })
+                .map(|stream| stream.priority.class())
+                .min()
+        };
+        let Some(best) = best else {
+            return None;
+        };
 
-            let ready = {
-                let connection = &self.connections[connection_index];
-                let stream = &connection.data_streams[stream_index];
-                match stream.front_len() {
-                    Some(len) if !stream.is_parked(now) => {
-                        // Both credits must cover the whole datagram.
-                        // A datagram larger than a window is let through
-                        // anyway: datagrams are atomic, and refusing it
-                        // would make the refill round spin forever.
-                        let oversized =
-                            len > stream.window || len > connection.connection_window;
-                        oversized || (stream.credit >= len && connection.connection_credit >= len)
+        // Sticky serial drain for a non-incremental best class; otherwise
+        // scan round-robin from the connection cursor for the first
+        // selectable stream in the best class.
+        let mut chosen: Option<usize> = None;
+        {
+            let connection = &self.connections[connection_index];
+            if !best.1 {
+                if let Some(current) = connection.current_stream {
+                    if current < stream_count {
+                        let stream = &connection.data_streams[current];
+                        if stream.priority.class() == best
+                            && stream.is_selectable(
+                                connection.connection_credit,
+                                connection.connection_window,
+                                now,
+                            )
+                        {
+                            chosen = Some(current);
+                        }
                     }
-                    _ => false,
                 }
-            };
-            if !ready {
-                continue;
             }
-
-            let connection = &mut self.connections[connection_index];
-            let stream = &mut connection.data_streams[stream_index];
-            let datagram = stream
-                .queue
-                .pop_front()
-                .expect("readiness was just checked for this stream");
-            let len = datagram.bytes.len() as u64;
-            let stream_id = stream.id;
-            stream.credit = stream.credit.saturating_sub(len);
-            stream.send_offset += len;
-            let endpoint = connection.endpoint;
-            connection.connection_credit = connection.connection_credit.saturating_sub(len);
-            connection.connection_send_offset += len;
-            self.data_cursor = flat + 1;
-
-            return Some(QueuedPacket {
-                endpoint,
-                stream_id,
-                kind: StreamKind::Data,
-                bytes: datagram.bytes,
-                pacing_reserved: datagram.pacing_reserved,
-            });
         }
-        None
+        if chosen.is_none() {
+            let start = self.connections[connection_index].next_stream % stream_count;
+            for step in 0..stream_count {
+                let stream_index = (start + step) % stream_count;
+                let in_best_class = {
+                    let connection = &self.connections[connection_index];
+                    let stream = &connection.data_streams[stream_index];
+                    stream.priority.class() == best
+                        && stream.is_selectable(
+                            connection.connection_credit,
+                            connection.connection_window,
+                            now,
+                        )
+                };
+                if in_best_class {
+                    chosen = Some(stream_index);
+                    break;
+                }
+            }
+        }
+        let stream_index = chosen.expect("the best class came from a selectable stream");
+
+        let connection = &mut self.connections[connection_index];
+        let stream = &mut connection.data_streams[stream_index];
+        let datagram = stream
+            .queue
+            .pop_front()
+            .expect("readiness was just checked for this stream");
+        let len = datagram.bytes.len() as u64;
+        let stream_id = stream.id;
+        let incremental = stream.priority.incremental;
+        stream.credit = stream.credit.saturating_sub(len);
+        stream.send_offset += len;
+        let endpoint = connection.endpoint;
+        connection.connection_credit = connection.connection_credit.saturating_sub(len);
+        connection.connection_send_offset += len;
+        connection.next_stream = stream_index + 1;
+        connection.current_stream = if incremental {
+            None
+        } else {
+            Some(stream_index)
+        };
+
+        Some(QueuedPacket {
+            endpoint,
+            stream_id,
+            kind: StreamKind::Data,
+            bytes: datagram.bytes,
+            pacing_reserved: datagram.pacing_reserved,
+        })
     }
 
     /// Whether any stream has a queued datagram that is not parked but
@@ -569,13 +832,13 @@ impl HydraMux {
     fn credit_blocked_exists(&self, now: Instant) -> bool {
         self.connections.iter().any(|connection| {
             connection.data_streams.iter().any(|stream| {
-                !stream.is_parked(now)
-                    && stream.front_len().is_some_and(|len| {
-                        let oversized =
-                            len > stream.window || len > connection.connection_window;
-                        !oversized
-                            && (stream.credit < len || connection.connection_credit < len)
-                    })
+                !stream.queue.is_empty()
+                    && !stream.is_parked(now)
+                    && !stream.is_selectable(
+                        connection.connection_credit,
+                        connection.connection_window,
+                        now,
+                    )
             })
         })
     }
@@ -591,6 +854,7 @@ impl HydraMux {
                 stream.credit = stream.window;
             }
         }
+        self.credit_refills += 1;
     }
 
     /// Park the stream `packet` came from until `until` and return the
@@ -604,6 +868,7 @@ impl HydraMux {
     /// by the engine; deferring one puts it back at the head of the control
     /// queue without parking (control has no pacing deadline to wait for).
     pub(crate) fn defer(&mut self, packet: QueuedPacket, until: Instant) {
+        let mut parked = false;
         let len = packet.bytes.len() as u64;
         let Some(index) = self.connection_index_of(packet.endpoint) else {
             return;
@@ -637,7 +902,11 @@ impl HydraMux {
                     .min(connection.connection_credit.saturating_add(len));
                 connection.connection_send_offset =
                     connection.connection_send_offset.saturating_sub(len);
+                parked = true;
             }
+        }
+        if parked {
+            self.deferred_packets += 1;
         }
     }
 
@@ -652,6 +921,17 @@ impl HydraMux {
             .filter(|stream| !stream.queue.is_empty())
             .filter_map(|stream| stream.parked_until)
             .min()
+    }
+
+    /// Snapshot of this mux's counters since construction.
+    #[allow(dead_code)]
+    pub(crate) fn stats(&self) -> HydraStats {
+        HydraStats {
+            selected_packets: self.selected_packets,
+            selected_bytes: self.selected_bytes,
+            deferred_packets: self.deferred_packets,
+            credit_refills: self.credit_refills,
+        }
     }
 
     #[allow(dead_code)]
@@ -829,6 +1109,17 @@ mod tests {
         assert_eq!(following.bytes, datagram("a2"));
         assert!(!following.pacing_reserved);
         assert!(mux.is_empty());
+        // `selected_*` counts selections, including a1's re-selection after
+        // parking (see `HydraStats`): a1, b1, a1 again, a2.
+        assert_eq!(
+            mux.stats(),
+            HydraStats {
+                selected_packets: 4,
+                selected_bytes: 8,
+                deferred_packets: 1,
+                credit_refills: 0,
+            }
+        );
     }
 
     #[test]
@@ -958,6 +1249,230 @@ mod tests {
         // A control datagram on a data stream id is a programming error,
         // not a packet to reroute silently.
         assert!(!mux.enqueue(peer, StreamKind::Control, first, datagram("bad")));
+    }
+
+    #[test]
+    fn connection_fairness_ignores_stream_count() {
+        let now = Instant::now();
+        let (first, second) = (endpoint(51820), endpoint(51821));
+        let mut mux = HydraMux::new(HydraConfig::default());
+
+        // The first peer opens two incremental streams, the second one
+        // stream. Hierarchical selection alternates connections first, so
+        // the extra stream buys the first peer no extra share — a flat
+        // stream-level round-robin would serve a1, a3, b1, a2, a4, b2.
+        let first_a = mux
+            .open_data_stream_with_priority(first, StreamPriority::new(3, true))
+            .unwrap();
+        let first_b = mux
+            .open_data_stream_with_priority(first, StreamPriority::new(3, true))
+            .unwrap();
+        let second_a = mux
+            .open_data_stream_with_priority(second, StreamPriority::new(3, true))
+            .unwrap();
+        assert!(mux.enqueue(first, StreamKind::Data, first_a, datagram("a1")));
+        assert!(mux.enqueue(first, StreamKind::Data, first_a, datagram("a2")));
+        assert!(mux.enqueue(first, StreamKind::Data, first_b, datagram("a3")));
+        assert!(mux.enqueue(first, StreamKind::Data, first_b, datagram("a4")));
+        assert!(mux.enqueue(second, StreamKind::Data, second_a, datagram("b1")));
+        assert!(mux.enqueue(second, StreamKind::Data, second_a, datagram("b2")));
+
+        let selected = drain(&mut mux, now);
+        let texts: Vec<Bytes> = selected.into_iter().map(|(_, _, _, bytes)| bytes).collect();
+        assert_eq!(
+            texts,
+            vec![
+                datagram("a1"),
+                datagram("b1"),
+                datagram("a3"),
+                datagram("b2"),
+                datagram("a2"),
+                datagram("a4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stream_priority_orders_by_urgency_then_incremental() {
+        let now = Instant::now();
+        let peer = endpoint(51820);
+        let mut mux = HydraMux::new(HydraConfig::default());
+
+        // RFC 9218 classes: urgency 1 non-incremental first (drained
+        // serially), then urgency 1 incremental, then the default
+        // urgency 3, then urgency 5 last.
+        let default = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(3, false))
+            .unwrap();
+        let inc1 = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(1, true))
+            .unwrap();
+        let serial1 = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(1, false))
+            .unwrap();
+        let low = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(5, true))
+            .unwrap();
+        let inc3 = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(3, true))
+            .unwrap();
+        for (stream, labels) in [
+            (default, &["d1", "d2"][..]),
+            (inc1, &["i1a", "i1b"][..]),
+            (serial1, &["s1a", "s1b"][..]),
+            (low, &["l1"][..]),
+            (inc3, &["i3"][..]),
+        ] {
+            for &label in labels {
+                assert!(mux.enqueue(peer, StreamKind::Data, stream, datagram(label)));
+            }
+        }
+
+        let selected = drain(&mut mux, now);
+        let texts: Vec<Bytes> = selected.into_iter().map(|(_, _, _, bytes)| bytes).collect();
+        assert_eq!(
+            texts,
+            vec![
+                datagram("s1a"),
+                datagram("s1b"),
+                datagram("i1a"),
+                datagram("i1b"),
+                datagram("d1"),
+                datagram("d2"),
+                datagram("i3"),
+                datagram("l1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn nonincremental_streams_drain_serially_incremental_round_robin() {
+        let now = Instant::now();
+        let peer = endpoint(51820);
+
+        // Two non-incremental streams at the same urgency: the first is
+        // kept current and drained whole before the second starts
+        // (RFC 9218 §4.2: concurrent service buys nothing here).
+        let mut mux = HydraMux::new(HydraConfig::default());
+        let first = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(3, false))
+            .unwrap();
+        let second = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(3, false))
+            .unwrap();
+        assert!(mux.enqueue(peer, StreamKind::Data, first, datagram("a1")));
+        assert!(mux.enqueue(peer, StreamKind::Data, first, datagram("a2")));
+        assert!(mux.enqueue(peer, StreamKind::Data, second, datagram("b1")));
+        assert!(mux.enqueue(peer, StreamKind::Data, second, datagram("b2")));
+        let texts: Vec<Bytes> = drain(&mut mux, now)
+            .into_iter()
+            .map(|(_, _, _, bytes)| bytes)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![datagram("a1"), datagram("a2"), datagram("b1"), datagram("b2")]
+        );
+
+        // The same shape with incremental streams interleaves instead.
+        let mut mux = HydraMux::new(HydraConfig::default());
+        let first = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(3, true))
+            .unwrap();
+        let second = mux
+            .open_data_stream_with_priority(peer, StreamPriority::new(3, true))
+            .unwrap();
+        assert!(mux.enqueue(peer, StreamKind::Data, first, datagram("a1")));
+        assert!(mux.enqueue(peer, StreamKind::Data, first, datagram("a2")));
+        assert!(mux.enqueue(peer, StreamKind::Data, second, datagram("b1")));
+        assert!(mux.enqueue(peer, StreamKind::Data, second, datagram("b2")));
+        let texts: Vec<Bytes> = drain(&mut mux, now)
+            .into_iter()
+            .map(|(_, _, _, bytes)| bytes)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![datagram("a1"), datagram("b1"), datagram("a2"), datagram("b2")]
+        );
+    }
+
+    #[test]
+    fn control_burst_yields_to_pending_data() {
+        let now = Instant::now();
+        let peer = endpoint(51820);
+        let mut mux = HydraMux::new(HydraConfig::default());
+
+        // Bounded strict priority: eight consecutive control datagrams
+        // (the default `max_control_burst`), one data datagram, then the
+        // remaining control datagrams.
+        for index in 0..10 {
+            mux.enqueue_datagram(peer, StreamKind::Control, datagram(&format!("c{index}")));
+        }
+        mux.enqueue_datagram(peer, StreamKind::Data, datagram("data"));
+
+        let selected = drain(&mut mux, now);
+        let texts: Vec<String> = selected
+            .iter()
+            .map(|(_, _, _, bytes)| String::from_utf8(bytes.to_vec()).unwrap())
+            .collect();
+        let mut expected: Vec<String> = (0..8).map(|index| format!("c{index}")).collect();
+        expected.push("data".to_owned());
+        expected.push("c8".to_owned());
+        expected.push("c9".to_owned());
+        assert_eq!(texts, expected);
+    }
+
+    #[test]
+    fn control_burst_bound_never_delays_control_behind_parked_data() {
+        let now = Instant::now();
+        let peer = endpoint(51820);
+        let config = HydraConfig {
+            max_control_burst: 2,
+            ..HydraConfig::default()
+        };
+        let mut mux = HydraMux::new(config);
+
+        mux.enqueue_datagram(peer, StreamKind::Data, datagram("a1"));
+        mux.enqueue_datagram(peer, StreamKind::Data, datagram("a2"));
+        let packet = mux.next_packet(now).unwrap();
+        mux.defer(packet, now + Duration::from_secs(100));
+
+        // All remaining data is parked: the burst bound must not hold
+        // control hostage — three control datagrams in a row still go.
+        for label in ["hs1", "hs2", "hs3"] {
+            mux.enqueue_datagram(peer, StreamKind::Control, datagram(label));
+        }
+        let texts: Vec<Bytes> = (0..3)
+            .map(|_| mux.next_packet(now).unwrap().bytes)
+            .collect();
+        assert_eq!(texts, vec![datagram("hs1"), datagram("hs2"), datagram("hs3")]);
+        assert!(mux.next_packet(now).is_none());
+    }
+
+    #[test]
+    fn stats_count_the_credit_refill_round() {
+        let now = Instant::now();
+        let (first, second) = (endpoint(51820), endpoint(51821));
+        let config = HydraConfig {
+            stream_window_bytes: 25,
+            connection_window_bytes: 1_000,
+            ..HydraConfig::default()
+        };
+        let mut mux = HydraMux::new(config);
+        for text in ["a1", "a2", "a3", "a4"] {
+            mux.enqueue_datagram(first, StreamKind::Data, padded(text));
+        }
+        mux.enqueue_datagram(second, StreamKind::Data, padded("b1"));
+
+        drain(&mut mux, now);
+        assert_eq!(
+            mux.stats(),
+            HydraStats {
+                selected_packets: 5,
+                selected_bytes: 50,
+                deferred_packets: 0,
+                credit_refills: 1,
+            }
+        );
     }
 
     #[test]
