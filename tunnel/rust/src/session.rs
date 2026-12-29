@@ -1,6 +1,6 @@
 use crate::proto::awg::session::v1::SessionMetadata as RpcSessionMetadata;
 use std::time::{SystemTime, UNIX_EPOCH};
-use uuid::{Uuid, Version};
+use uuid::Uuid;
 
 /// Runtime identity for one active tunnel session.
 ///
@@ -48,6 +48,7 @@ impl SessionMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Version;
 
     #[test]
     fn new_sessions_get_distinct_random_v4_identities() {
