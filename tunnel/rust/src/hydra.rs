@@ -259,6 +259,7 @@ fn header_checksum(header: &[u8]) -> u16 {
 }
 
 /// One fully reassembled message delivered by the demultiplexer.
+#[allow(dead_code)] // stream_id/msg_seq are diagnostics for tests and logs
 pub(crate) struct CompletedMessage {
     pub stream_id: StreamId,
     pub msg_seq: u64,
@@ -335,9 +336,7 @@ pub(crate) struct HydraEndpoint {
     peer_initial_stream_window: u64,
     peer_max_datagram_size: Option<usize>,
     settings_pending: bool,
-    goaway_pending: Option<u64>,
     goaway_received: Option<u64>,
-    ping_pending: bool,
     ping_counter: u64,
     tx_datagram_seq: u16,
     last_served: Option<StreamId>,
@@ -399,9 +398,7 @@ impl HydraEndpoint {
             peer_initial_stream_window: stream_window,
             peer_max_datagram_size: None,
             settings_pending: true,
-            goaway_pending: None,
             goaway_received: None,
-            ping_pending: false,
             ping_counter: 0,
             tx_datagram_seq: 0,
             last_served: None,
@@ -514,34 +511,42 @@ impl HydraEndpoint {
     /// Queue a graceful-shutdown GOAWAY (`last_stream_id` is the last stream
     /// the peer will process; streams above it are refused from now on).
     pub(crate) fn goaway(&mut self, last_stream_id: u64) {
-        self.goaway_pending = Some(last_stream_id);
+        self.outbox.push_back(OutFrame::Goaway(last_stream_id));
     }
 
     /// Queue a PING control frame for the next drained datagram.
     pub(crate) fn queue_ping(&mut self) {
-        self.ping_pending = true;
+        self.ping_counter += 1;
+        let counter = self.ping_counter;
+        self.outbox.push_back(OutFrame::Ping(counter));
     }
 
+    #[allow(dead_code)] // test/diagnostic surface
     pub(crate) fn dropped_messages(&self) -> u64 {
         self.dropped_messages
     }
 
+    #[allow(dead_code)] // test/diagnostic surface
     pub(crate) fn bad_datagrams(&self) -> u64 {
         self.bad_datagrams
     }
 
+    #[allow(dead_code)] // test/diagnostic surface
     pub(crate) fn delivered_messages(&self) -> u64 {
         self.delivered_messages
     }
 
+    #[allow(dead_code)] // test/diagnostic surface
     pub(crate) fn datagrams_sent(&self) -> u64 {
         self.datagrams_sent
     }
 
+    #[allow(dead_code)] // test/diagnostic surface
     pub(crate) fn settings_mismatch(&self) -> bool {
         self.settings_mismatch
     }
 
+    #[allow(dead_code)] // test/diagnostic surface
     pub(crate) fn peer_setting(&self, id: u64) -> Option<u64> {
         self.peer_settings.get(&id).copied()
     }
@@ -581,30 +586,6 @@ impl HydraEndpoint {
                 self.outbox.pop_front();
                 frame_count += 1;
             }
-            if let Some(last) = self.goaway_pending {
-                let mut payload = Vec::new();
-                encode_varint(&mut payload, last);
-                let mut frame = Vec::new();
-                encode_frame(&mut frame, FRAME_GOAWAY, &payload);
-                if frame_count == 0 || body.len() + frame.len() <= budget {
-                    body.extend_from_slice(&frame);
-                    frame_count += 1;
-                    self.goaway_pending = None;
-                }
-            }
-            if self.ping_pending {
-                self.ping_pending = false;
-                self.ping_counter += 1;
-                let mut frame = Vec::new();
-                encode_frame(&mut frame, FRAME_PING, &self.ping_counter.to_be_bytes());
-                if frame_count == 0 || body.len() + frame.len() <= budget {
-                    body.extend_from_slice(&frame);
-                    frame_count += 1;
-                } else {
-                    self.ping_pending = true;
-                }
-            }
-
             while body.len() < budget {
                 let Some(stream_id) = self.pick_stream() else {
                     break;
