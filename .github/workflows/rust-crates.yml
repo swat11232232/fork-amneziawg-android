@@ -73,7 +73,7 @@ jobs:
               raise SystemExit(0)
 
           lines = log_path.read_text(errors="replace").splitlines()
-          warnings = [line.strip() for line in lines if re.match(r"^warning:", line)]
+          warnings = [line.strip() for line in lines if re.search(r": warning(?:\[|:)", line)]
           seen = set()
           reported = 0
           for warning in warnings:
@@ -107,7 +107,7 @@ jobs:
 
           lines = log_path.read_text(errors="replace").splitlines()
           pattern = re.compile(
-              r"^error(\[E\d+\])?:"
+              r"(?:^|:\s)error(\[E\d+\])?:"
               r"|^error: could not compile"
               r"|^test .* FAILED$"
               r"|^---- .* stdout ----$"

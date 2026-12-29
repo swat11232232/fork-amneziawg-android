@@ -746,9 +746,7 @@ impl HydraMux {
                 .map(|stream| stream.priority.class())
                 .min()
         };
-        let Some(best) = best else {
-            return None;
-        };
+        let best = best?;
 
         // Sticky serial drain for a non-incremental best class; otherwise
         // scan round-robin from the connection cursor for the first
@@ -985,8 +983,9 @@ mod tests {
     /// A 10-byte datagram carrying `text` as a prefix, for the credit tests
     /// whose windows are sized in tens of bytes.
     fn padded(text: &str) -> Bytes {
-        let mut label = text.to_owned();
-        label.resize(10, '.');
+        // `String` has no `resize`; pad the byte vector instead.
+        let mut label = text.as_bytes().to_vec();
+        label.resize(10, b'.');
         Bytes::from(label)
     }
 
