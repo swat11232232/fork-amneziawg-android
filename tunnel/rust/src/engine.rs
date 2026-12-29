@@ -265,7 +265,7 @@ impl EngineRecord {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
                 eprintln!("[awg-rust] failed to start tunnel engine: {error}");
-                let _ = runtime.block_on(rpc_server.shutdown());
+                runtime.block_on(rpc_server.shutdown());
                 let _ = runtime.block_on(task);
                 runtime.shutdown_timeout(Duration::from_secs(2));
                 self.session.lock().take();
@@ -273,7 +273,7 @@ impl EngineRecord {
             }
             Err(error) => {
                 eprintln!("[awg-rust] tunnel engine exited during startup: {error}");
-                let _ = runtime.block_on(rpc_server.shutdown());
+                runtime.block_on(rpc_server.shutdown());
                 let _ = runtime.block_on(task);
                 runtime.shutdown_timeout(Duration::from_secs(2));
                 self.session.lock().take();
@@ -558,22 +558,21 @@ async fn run_engine(
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
 
-    loop {
-        tokio::select! {
-            _ = stop.changed() => break,
-            result = tasks.join_next() => {
-                match result {
-                    Some(Ok(Ok(()))) => break,
-                    Some(Ok(Err(error))) => {
-                        eprintln!("[awg-rust] tunnel task stopped: {error}");
-                        break;
-                    }
-                    Some(Err(error)) => {
-                        eprintln!("[awg-rust] tunnel task panicked: {error}");
-                        break;
-                    }
-                    None => break,
+    // Exactly one of these two events ends the tunnel: the stop signal, or a
+    // data-path task finishing (or panicking) on its own. Both paths fall
+    // through to the teardown below, so this is a single wait, not a loop.
+    tokio::select! {
+        _ = stop.changed() => {}
+        result = tasks.join_next() => {
+            match result {
+                Some(Ok(Ok(()))) => {}
+                Some(Ok(Err(error))) => {
+                    eprintln!("[awg-rust] tunnel task stopped: {error}");
                 }
+                Some(Err(error)) => {
+                    eprintln!("[awg-rust] tunnel task panicked: {error}");
+                }
+                None => {}
             }
         }
     }
@@ -1070,10 +1069,10 @@ const MAX_SEND_BATCH: usize = 64;
 ///
 /// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
 /// answers how long the caller may wait, and everything that is ready inside
-/// that same quantum - including the rest of a TUN burst, see `tun_to_network`
-/// - leaves the machine in one syscall. Batching is
-/// independent of Titanium's state - a build where nothing is ever delayed
-/// coalesces a whole timer tick's worth of datagrams just as well - and it
+/// that same quantum leaves the machine in one syscall, including the rest of
+/// a TUN burst (which `tun_to_network` drains before calling here). Batching
+/// is independent of Titanium's state, so a run where nothing is ever delayed
+/// coalesces a whole timer tick's worth of datagrams just as well, and it
 /// never changes what reaches the wire: a refused, partial or unsupported
 /// `sendmmsg` falls back to the ordinary per-datagram path below, which also
 /// supplies the waiting when the socket buffer is full.
@@ -1439,7 +1438,7 @@ mod tests {
 
         let mut initiator = Tunn::new_with_amnezia3(
             peer_private,
-            local_public.clone(),
+            local_public,
             None,
             None,
             1,
@@ -1530,7 +1529,7 @@ mod tests {
         let client_rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
         let mut client = Tunn::new_with_amnezia3(
             local_private.clone(),
-            peer_public.clone(),
+            peer_public,
             None,
             None,
             7,
@@ -1551,7 +1550,7 @@ mod tests {
         let server_rate_limiter = Arc::new(RateLimiter::new(&peer_public, 0));
         let mut server = Tunn::new_with_amnezia3(
             peer_private,
-            local_public.clone(),
+            local_public,
             None,
             None,
             1,
