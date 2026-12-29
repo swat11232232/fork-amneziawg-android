@@ -1,4 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::{HydraConfig, HydraMux, StreamKind};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -20,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
-use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
@@ -597,22 +597,11 @@ async fn tun_to_network(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        let mut packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-
-        // Pick up the rest of the burst the TUN already has queued. Those
-        // datagrams arrive within the same pacing quantum, so they should
-        // leave in one `sendmmsg` rather than one syscall each; nothing here
-        // waits, so a single packet still leaves immediately.
-        while packets.len() < MAX_SEND_BATCH {
-            let Some(read) = try_read_tun_packet(&tun, &mut input[..])? else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            packets.extend(encapsulate_packet(&state, &input[..read], &mut output[..]));
-        }
-
+        // One TUN packet per wake-up: HYDRA interleaves whatever a wake-up
+        // produced, and there is no burst-draining into a send batch any
+        // more. The next loop iteration picks up the next queued packet
+        // immediately, so nothing is held back.
+        let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
         send_network_packets(&sockets, packets).await;
     }
 }
@@ -694,33 +683,6 @@ async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Resul
             Ok(Err(error)) => return Err(error),
             Err(_) => continue,
         }
-    }
-}
-
-/// Non-blocking variant of [`read_tun_packet`], used only to collect the rest
-/// of a burst that has already arrived. `Ok(None)` means the TUN has nothing
-/// more queued right now.
-fn try_read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<Option<usize>> {
-    let read = tun.try_io(Interest::READABLE, |inner| {
-        // SAFETY: `inner` owns the TUN descriptor for the duration of the call
-        // and `output` is a live buffer of the advertised length.
-        let result = unsafe {
-            libc::read(
-                inner.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-            )
-        };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(result as usize)
-        }
-    });
-    match read {
-        Ok(read) => Ok(Some(read)),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
@@ -1045,8 +1007,9 @@ fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<Net
 }
 
 /// Handshake and cookie control traffic must not sit behind a backlog of paced
-/// data packets, and it is never batched. Classification is local only; the
-/// bytes sent on the wire are unchanged.
+/// data packets: HYDRA puts it on the connection's control stream, which is
+/// served before data and bypasses the pacer. Classification is local only;
+/// the bytes sent on the wire are unchanged.
 fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
     PacketClassifier::from_config(amnezia)
         .classify(bytes)
@@ -1058,194 +1021,102 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
         })
 }
 
-/// Number of datagrams one `sendmmsg` call may carry. Linux allows up to
-/// `UIO_MAXIOV` (1024) messages; 64 keeps the header/address arrays small,
-/// amortizes the syscall over a whole pacing quantum at any sane MTU, and
-/// matches the batch sizes other userspace WireGuard data paths use.
-const MAX_SEND_BATCH: usize = 64;
-
-/// Send every datagram the engine produced in this wake-up, coalescing each
-/// run of data packets that is ready *now* into one `sendmmsg`.
+/// Send every datagram the engine produced in this wake-up through HYDRA,
+/// one `send_to` per datagram. There is no `sendmmsg` batching anywhere in
+/// the engine any more: coalescing a ready prefix into one syscall made a
+/// paced datagram for one peer stall everything queued behind it in the
+/// same wake-up (head-of-line blocking), which is exactly what HTTP/3-style
+/// stream multiplexing exists to remove. See `crate::hydra` for the model.
 ///
-/// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
-/// answers how long the caller may wait, and everything that is ready inside
-/// that same quantum leaves the machine in one syscall, including the rest of
-/// a TUN burst (which `tun_to_network` drains before calling here). Batching
-/// is independent of Titanium's state, so a run where nothing is ever delayed
-/// coalesces a whole timer tick's worth of datagrams just as well, and it
-/// never changes what reaches the wire: a refused, partial or unsupported
-/// `sendmmsg` falls back to the ordinary per-datagram path below, which also
-/// supplies the waiting when the socket buffer is full.
+/// This remains the second half of the pacing design: Titanium's `reserve`
+/// answers how long a *selected data datagram* may have to wait, and HYDRA
+/// turns that answer into parking instead of an inline sleep. A delayed
+/// datagram is deferred — its stream is parked until the pacing deadline —
+/// and the scheduler immediately serves the next ready stream (another
+/// peer, or the control stream). The task sleeps only when every remaining
+/// stream is parked, and then only until the earliest deadline. A deferred
+/// datagram is marked `pacing_reserved` by HYDRA and sent without a second
+/// reservation when its deadline arrives. Control datagrams bypass the
+/// pacer entirely, as before. Bytes reach the wire unchanged: HYDRA is a
+/// local scheduler, not a wire protocol.
 async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    let mut batch: Vec<NetworkPacket> = Vec::with_capacity(MAX_SEND_BATCH);
-
-    for packet in packets {
-        if is_control_packet(&sockets.amnezia, &packet.bytes) {
-            flush_batch(sockets, &mut batch).await;
-            if let Some(socket) = sockets.for_address(packet.endpoint) {
-                send_single(&socket, &packet, &sockets.titanium).await;
-            }
-            continue;
-        }
-
-        let delay = sockets
-            .titanium
-            .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
-        if !delay.is_zero() {
-            // The schedule is now in the future: everything accumulated so far
-            // belongs to the quantum that just ended, so it leaves before the
-            // wait - otherwise the pacer would serialize itself again.
-            flush_batch(sockets, &mut batch).await;
-            tokio::time::sleep(delay).await;
-        }
-
-        // One `sendmmsg` call addresses one family at a time.
-        if batch.len() == MAX_SEND_BATCH
-            || batch
-                .last()
-                .is_some_and(|queued| queued.endpoint.is_ipv4() != packet.endpoint.is_ipv4())
-        {
-            flush_batch(sockets, &mut batch).await;
-        }
-        batch.push(packet);
-    }
-
-    flush_batch(sockets, &mut batch).await;
-}
-
-/// Deliver one accumulated batch, grouped by address family.
-///
-/// The grouping is a stable sort in place, so it allocates nothing and the
-/// per-family datagram order is preserved. A batch is one engine wake-up's
-/// worth of datagrams, so ordering the two families against each other carries
-/// no meaning (they are different sockets and, normally, different peers).
-async fn flush_batch(sockets: &SocketSet, batch: &mut Vec<NetworkPacket>) {
-    if batch.is_empty() {
+    if packets.is_empty() {
         return;
     }
-    let mut queued = std::mem::take(batch);
-    queued.sort_by_key(|packet| packet.endpoint.is_ipv6());
-    let split = queued.partition_point(|packet| packet.endpoint.is_ipv4());
 
-    for group in [&queued[..split], &queued[split..]] {
-        let Some(first) = group.first() else {
+    let mut hydra = HydraMux::new(HydraConfig::default());
+    for packet in packets {
+        let kind = if is_control_packet(&sockets.amnezia, &packet.bytes) {
+            StreamKind::Control
+        } else {
+            StreamKind::Data
+        };
+        hydra.enqueue_datagram(packet.endpoint, kind, packet.bytes);
+    }
+
+    loop {
+        let Some(packet) = hydra.next_packet(Instant::now()) else {
+            // Nothing is selectable: either the mux is drained, or every
+            // queued stream is parked for pacing. Sleep only in the second
+            // case, and only until the earliest parking deadline — no
+            // ready stream is ever made to wait for a parked one.
+            let Some(deadline) = hydra.earliest_wakeup() else {
+                break;
+            };
+            let delay = deadline.saturating_duration_since(Instant::now());
+            if delay.is_zero() {
+                // The deadline passed between the selection attempt and
+                // this check (a scheduling wake-up raced us): loop around
+                // and select the now-expired stream instead of sleeping.
+                // This cannot spin — parked-until in the past is exactly
+                // the ready condition `next_packet` checks.
+                continue;
+            }
+            tokio::time::sleep(delay).await;
             continue;
         };
-        let Some(socket) = sockets.for_address(first.endpoint) else {
+
+        let Some(socket) = sockets.for_address(packet.endpoint) else {
             continue;
         };
 
-        let mut batched = 0usize;
-        if group.len() > 1 {
-            match send_batch(&socket, group) {
-                Ok(sent) => batched = sent.min(group.len()),
-                Err(error) => {
-                    // `Unsupported` means this platform has no batching and
-                    // `WouldBlock` means the fallback below is about to wait;
-                    // neither is worth a log line.
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock
-                    ) {
-                        eprintln!("[awg-rust] batched UDP send failed: {error}");
-                    }
-                }
+        if packet.kind == StreamKind::Data && !packet.pacing_reserved {
+            let now = Instant::now();
+            let delay = sockets
+                .titanium
+                .reserve(packet.endpoint, packet.bytes.len(), now);
+            if !delay.is_zero() {
+                hydra.defer(packet, now + delay);
+                continue;
             }
         }
 
-        let now = Instant::now();
-        for packet in &group[..batched] {
-            sockets.titanium.on_send(packet.endpoint, now);
-        }
-        for packet in &group[batched..] {
-            send_single(&socket, packet, &sockets.titanium).await;
-        }
+        send_one(&socket, packet.endpoint, &packet.bytes, &sockets.titanium).await;
     }
 }
 
 /// Send one datagram through the ordinary per-datagram path, waiting for the
-/// socket when necessary.
-async fn send_single(socket: &UdpSocket, packet: &NetworkPacket, titanium: &TitaniumPacer) {
-    match socket.send_to(&packet.bytes, packet.endpoint).await {
-        Ok(written) if written == packet.bytes.len() => {
-            titanium.on_send(packet.endpoint, Instant::now());
+/// socket when necessary. This is now the *only* way datagrams leave the
+/// engine: HYDRA decides the order, each datagram gets its own `send_to`.
+async fn send_one(
+    socket: &UdpSocket,
+    endpoint: SocketAddr,
+    bytes: &Bytes,
+    titanium: &TitaniumPacer,
+) {
+    match socket.send_to(bytes, endpoint).await {
+        Ok(written) if written == bytes.len() => {
+            titanium.on_send(endpoint, Instant::now());
         }
         Ok(_) => {
             eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-            titanium.on_send_error(packet.endpoint);
+            titanium.on_send_error(endpoint);
         }
         Err(error) => {
             eprintln!("[awg-rust] UDP send failed: {error}");
-            titanium.on_send_error(packet.endpoint);
+            titanium.on_send_error(endpoint);
         }
     }
-}
-
-/// Hand a whole batch to one `sendmmsg` syscall and report how many leading
-/// datagrams the kernel accepted.
-///
-/// Platforms without `sendmmsg` report `Unsupported`, so the caller's
-/// per-datagram fallback is the only path there.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, packets: &[NetworkPacket]) -> io::Result<usize> {
-    let count = packets.len().min(MAX_SEND_BATCH);
-    if count == 0 {
-        return Ok(0);
-    }
-
-    // `SockAddr` owns the kernel-format address, so no sockaddr is built by
-    // hand here. The vectors are fully built before any pointer into them is
-    // stored, and neither is reallocated afterwards.
-    let addresses: Vec<SockAddr> = packets
-        .iter()
-        .take(count)
-        .map(|packet| SockAddr::from(packet.endpoint))
-        .collect();
-    let mut vectors: Vec<libc::iovec> = Vec::with_capacity(count);
-    for packet in packets.iter().take(count) {
-        let bytes: &[u8] = &packet.bytes;
-        vectors.push(libc::iovec {
-            iov_base: bytes.as_ptr() as *mut libc::c_void,
-            iov_len: bytes.len(),
-        });
-    }
-    // SAFETY: `mmsghdr` is a plain C struct; an all-zero value whose pointers
-    // and lengths are filled in below is a valid initial state.
-    let mut messages: Vec<libc::mmsghdr> = std::iter::repeat_with(|| unsafe { std::mem::zeroed() })
-        .take(count)
-        .collect();
-    for (index, message) in messages.iter_mut().enumerate() {
-        message.msg_hdr.msg_name = addresses[index].as_ptr() as *mut libc::c_void;
-        message.msg_hdr.msg_namelen = addresses[index].len();
-        message.msg_hdr.msg_iov = &mut vectors[index] as *mut libc::iovec;
-        message.msg_hdr.msg_iovlen = 1;
-    }
-
-    // The raw syscall is used rather than a libc wrapper: `libc::sendmmsg` is
-    // not declared for every Android/target combination this crate builds for,
-    // while `SYS_sendmmsg` has existed on every kernel the engine runs on.
-    //
-    // SAFETY: the descriptor is owned by `socket` for the duration of the
-    // call, `messages` holds `count` initialised entries, and every message
-    // points at a live address and a live buffer owned by `packets`.
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_sendmmsg,
-            socket.as_raw_fd(),
-            messages.as_mut_ptr(),
-            count as libc::c_uint,
-            0 as libc::c_int,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sent as usize)
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn send_batch(_socket: &UdpSocket, _packets: &[NetworkPacket]) -> io::Result<usize> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
@@ -1305,12 +1176,13 @@ fn find(handle: i32) -> Option<Arc<EngineRecord>> {
 mod tests {
     use super::*;
 
-    /// The batched send path must deliver every datagram, in order, to the
-    /// address each message names - including several distinct peers in one
-    /// call.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    /// The HYDRA send path must deliver every datagram to the endpoint it
+    /// names - including several distinct peers in one wake-up, one
+    /// `send_to` at a time (there is no batched syscall any more) - and a
+    /// control datagram queued behind data must still go first on its
+    /// connection, ahead of that connection's data stream.
     #[test]
-    fn send_batch_delivers_every_datagram_to_its_own_endpoint() {
+    fn hydra_send_path_delivers_every_datagram_and_serves_control_first() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1318,51 +1190,75 @@ mod tests {
         runtime.block_on(async {
             let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
             let first_endpoint = first.local_addr().unwrap();
             let second_endpoint = second.local_addr().unwrap();
 
+            // A handshake-initiation-shaped datagram: message type 1 at the
+            // fixed handshake-init size, which `is_control_packet`
+            // classifies onto the HYDRA control stream.
+            let mut control = vec![0u8; HANDSHAKE_INIT_SIZE];
+            control[..4].copy_from_slice(&1u32.to_le_bytes());
+
+            let sockets = SocketSet {
+                v4: Arc::clone(&sender),
+                v6: None,
+                amnezia: Amnezia3Config::default(),
+                titanium: Arc::new(TitaniumPacer::new()),
+                pacing_feed: Arc::new(PacingFeed::new()),
+            };
             let packets: Vec<NetworkPacket> = vec![
                 NetworkPacket {
-                    bytes: Bytes::from_static(b"one"),
+                    bytes: Bytes::from_static(b"a1"),
                     endpoint: first_endpoint,
                 },
                 NetworkPacket {
-                    bytes: Bytes::from_static(b"two"),
+                    bytes: Bytes::from_static(b"b1"),
                     endpoint: second_endpoint,
                 },
                 NetworkPacket {
-                    bytes: Bytes::from_static(b"three"),
+                    bytes: Bytes::from(control.clone()),
                     endpoint: first_endpoint,
                 },
                 NetworkPacket {
-                    bytes: Bytes::from_static(b"four"),
-                    endpoint: second_endpoint,
+                    bytes: Bytes::from_static(b"a2"),
+                    endpoint: first_endpoint,
                 },
             ];
 
-            // A whole batch leaves through one sendmmsg call.
-            assert_eq!(send_batch(&sender, &packets).unwrap(), packets.len());
+            send_network_packets(&sockets, packets).await;
 
-            let mut buffer = [0u8; 64];
-            for expected in [b"one".as_slice(), b"three".as_slice()] {
-                let (read, source) = first.recv_from(&mut buffer).await.unwrap();
+            async fn recv_timeout(
+                socket: &UdpSocket,
+                buffer: &mut [u8],
+            ) -> io::Result<(usize, SocketAddr)> {
+                tokio::time::timeout(Duration::from_secs(2), socket.recv_from(buffer))
+                    .await
+                    .expect("timed out waiting for a HYDRA-sent datagram")
+            }
+
+            let mut buffer = vec![0u8; 512];
+            // First peer: control stream first, then its data stream in
+            // order, each datagram from the shared sender socket.
+            let (read, source) = recv_timeout(&first, &mut buffer).await.unwrap();
+            assert_eq!(source, sender.local_addr().unwrap());
+            assert_eq!(&buffer[..read], control.as_slice());
+            for expected in [b"a1".as_slice(), b"a2".as_slice()] {
+                let (read, source) = recv_timeout(&first, &mut buffer).await.unwrap();
                 assert_eq!(source, sender.local_addr().unwrap());
                 assert_eq!(&buffer[..read], expected);
             }
-            for expected in [b"two".as_slice(), b"four".as_slice()] {
-                let (read, source) = second.recv_from(&mut buffer).await.unwrap();
-                assert_eq!(source, sender.local_addr().unwrap());
-                assert_eq!(&buffer[..read], expected);
-            }
+            // Second peer is unaffected by the first peer's control traffic.
+            let (read, source) = recv_timeout(&second, &mut buffer).await.unwrap();
+            assert_eq!(source, sender.local_addr().unwrap());
+            assert_eq!(&buffer[..read], b"b1");
         });
     }
 
-    /// Whatever the batch path does, the per-datagram fallback has to remain
-    /// available: the adapter is expected to use it for every single-datagram
-    /// batch, and for anything a `sendmmsg` call leaves unsent.
+    /// The per-datagram path is the only send path HYDRA has: `send_one`
+    /// must deliver a datagram and report it to Titanium.
     #[test]
-    fn the_per_datagram_fallback_still_delivers() {
+    fn send_one_delivers_a_datagram() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1371,15 +1267,9 @@ mod tests {
             let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let endpoint = receiver.local_addr().unwrap();
-            let packet = NetworkPacket {
-                bytes: Bytes::from_static(b"solo"),
-                endpoint,
-            };
             let titanium = TitaniumPacer::new();
 
-            // The adapter sends a one-datagram batch through the ordinary
-            // path, which is where the pacing wait lives.
-            send_single(&sender, &packet, &titanium).await;
+            send_one(&sender, endpoint, &Bytes::from_static(b"solo"), &titanium).await;
 
             let mut buffer = [0u8; 16];
             let (read, _) = receiver.recv_from(&mut buffer).await.unwrap();
