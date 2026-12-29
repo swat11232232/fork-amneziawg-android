@@ -1047,7 +1047,9 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
         } else {
             StreamClass::Data
         };
-        sockets
+        // `None` means the frame was dropped because GOAWAY refused a
+        // new stream; frames for open streams always enqueue eventually.
+        let _ = sockets
             .hydra
             .enqueue(packet.endpoint, packet.bytes, class)
             .await;
@@ -1078,6 +1080,7 @@ async fn hydra_pump(sockets: SocketSet, mut stop: watch::Receiver<bool>) -> io::
         sockets
             .hydra
             .prune_idle(Instant::now(), STREAM_IDLE_TIMEOUT);
+        sockets.hydra.autotune_tick(Instant::now());
 
         // Drain everything that can leave right now.
         while let Some(frame) = sockets.hydra.poll_ready(Instant::now(), &mut reserve) {
