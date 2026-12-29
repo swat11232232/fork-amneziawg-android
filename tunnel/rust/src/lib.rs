@@ -2,12 +2,14 @@
 
 mod config;
 mod engine;
+mod hydra;
 mod jni;
 mod key;
 mod pacing;
 mod rpc;
 mod session;
 mod titanium;
+mod wpack;
 
 #[cfg(test)]
 mod requested_crates_tests;
