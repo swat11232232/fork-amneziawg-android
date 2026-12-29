@@ -6,34 +6,97 @@
 //! not BBR: the kernel's TCP BBR is clocked by per-packet ACKs, while
 //! AmneziaWG runs over UDP and this engine has no ACK channel. Titanium
 //! therefore feeds its model from what awgtun already exposes - received-byte
-//! delivery samples, the downstream loss estimate, and the handshake RTT -
-//! and it never rewrites packet bytes, invents UDP ACKs, or needs sysctl or
+//! delivery samples, the downstream loss estimate, and RTT samples - and it
+//! never rewrites packet bytes, invents UDP ACKs, or needs sysctl or
 //! root-level tuning.
 //!
-//! The feedback reaches Titanium over the loopback ConnectRPC service
-//! (`SessionService.GetPeerPacingStats`): the engine timer publishes raw
-//! awgtun counters into the RPC feed, and [`TitaniumPacer::poll_rpc`]
-//! consumes the per-peer delivered bytes, elapsed time, RTT, and loss the
-//! RPC endpoint derives from them. Titanium no longer reads `Tunn::stats()`
-//! directly.
+//! ## Feedback path: shared memory, not RPC
 //!
-//! Model details follow the kernel BBR / draft-ietf-ccwg-bbr (BBRv3) shape
-//! where the UDP feedback permits: the bottleneck bandwidth is a
-//! *windowed-max filter* over recent delivery-rate samples rather than a
-//! periodic reset to the latest sample, state-machine rounds are scaled by
-//! the measured RTT (a round is one feedback delay, not a fixed 100 ms),
-//! `min_rtt` is only refreshed by a lower sample so the 10 s expiry actually
-//! reaches ProbeRTT (which then supplies the next `min_rtt` from the minimum
-//! observed during the drain), multiplicative decreases from queueing or
-//! loss are applied at most once per round, and the pacer allows a bounded
-//! pacing quantum ahead of schedule so sub-millisecond pacing intervals are
-//! not destroyed by timer wakeup granularity (~1 ms for `tokio::sleep`).
+//! The engine timer publishes the raw awgtun counters into a lock-free feed
+//! (`crate::pacing::PacingFeed`: one seqlock slot of `AtomicU64`/`AtomicU32`
+//! per peer), and [`TitaniumPacer::pump`] reads that snapshot in-process.
+//! `SessionService.GetPeerPacingStats` still exists, but it is now only the
+//! *external* API for the Android UI. Nothing in Titanium's control loop
+//! serializes a protobuf, opens a socket, or waits for a task to be woken:
+//! those costs (HTTP framing plus two loopback wakeups per peer per tick) were
+//! pure latency added to the pacing decision that the decision was then blamed
+//! for. Each consumer also keeps its own delivered/elapsed baseline, so a
+//! UI polling faster than the timer cannot shorten the window Titanium sees.
+//!
+//! ## RTT: inbound traffic, not only the handshake
+//!
+//! The handshake RTT awgtun reports is refreshed only when a handshake runs -
+//! every couple of minutes on a healthy tunnel - which is far too slow for a
+//! controller whose rounds are RTT-scaled and whose `min_rtt` filter expires
+//! after 10 s. Titanium therefore also samples RTT from inbound traffic:
+//! [`TitaniumController::on_send`] remembers when the first datagram of a
+//! *quiet* period left for an endpoint, and
+//! [`TitaniumController::on_inbound`] turns the next authenticated datagram
+//! from that endpoint into a sample of `now - last_send`. The quiet-period
+//! rule matters: under sustained two-way traffic the datagram that comes back
+//! answers something much older than our latest send, so pairing it with that
+//! send would fabricate a sub-millisecond RTT and collapse the BDP estimate -
+//! such traffic simply yields no samples. What remains is an *upper* bound on
+//! the round trip, which is what a min filter wants: the minimum over many
+//! opportunities approaches the propagation delay, and anything inflated is
+//! either absorbed by the filter or becomes the queueing signal. Samples far
+//! *below* the current estimate are treated as suspects and need several
+//! confirmations before they may lower `min_rtt`, following the same
+//! plausibility reasoning as QUIC's use of `min_rtt` to reject implausible
+//! samples. Only the first datagram back consumes an opportunity, so a burst
+//! of returns cannot flood the queueing detector.
+//!
+//! ## Startup fairness
+//!
+//! Startup's exponential gain is what makes the pacer useful, and it is also
+//! the phase that damages co-flows: it deliberately builds a standing queue,
+//! which loss-based competitors see as congestion. Titanium keeps the gain
+//! (a timid gain mostly starves this flow, and the literature says the flow
+//! that grabs more during Startup keeps it), and instead bounds the *time*
+//! spent in that state:
+//!
+//! - the existing plateau test (three rounds without a 25% bandwidth gain),
+//! - loss above the BBRv3 tolerance, which leaves Startup for Drain,
+//! - a queueing test: two consecutive rounds with `latest_rtt` at least
+//!   `1.25x min_rtt` exit to Drain early. This is the Hystart++-like early
+//!   exit that real-time BBR variants propose, made cheaper here by the round
+//!   gate: one round is one RTT, not one timer tick,
+//! - a hard 2 s cap, so a path that never plateaus (or that hides growth
+//!   behind progressive queueing) cannot ramp forever.
+//!
+//! Leaving Startup early is cheap: the next ProbeBW cycle starts with the
+//! 1.25 up-probe anyway, so a spurious exit costs a round and does not lock
+//! the pacer into a low rate.
+//!
+//! ## One quantum, one syscall
+//!
+//! Pacing and transmission are separated on purpose. The pacer answers "how
+//! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine's UDP
+//! adapter coalesces everything that is ready within that same pacing quantum
+//! into a single `sendmmsg` (see `engine::send_network_packets`). That
+//! batching does not depend on Titanium being in any particular state: it is a
+//! property of the adapter, so a run where nothing is ever delayed coalesces a
+//! whole tick's worth of datagrams just as well, and control datagrams
+//! (handshakes, cookies) always bypass both the pacer and the batch.
+//!
+//! ## Model details
+//!
+//! The model follows the kernel BBR / draft-ietf-ccwg-bbr (BBRv3) shape
+//! where the UDP feedback permits: the bottleneck bandwidth is a *windowed-max
+//! filter* over recent delivery-rate samples rather than a periodic reset to
+//! the latest sample, state-machine rounds are scaled by the measured RTT (a
+//! round is one feedback delay, not a fixed 100 ms), `min_rtt` is only
+//! refreshed by a lower sample so the 10 s expiry actually reaches ProbeRTT
+//! (which then supplies the next `min_rtt` from the minimum observed during the
+//! drain), multiplicative decreases from queueing or loss are applied at most
+//! once per round, and the pacer allows a bounded pacing quantum ahead of
+//! schedule so sub-millisecond pacing intervals are not destroyed by timer
+//! wakeup granularity (~1 ms for `tokio::sleep`).
 
-use crate::proto::awg::session::v1::{GetPeerPacingStatsRequest, SessionServiceClient};
-use connectrpc::client::HttpClient;
+use crate::pacing::{DeltaTracker, PacingFeed};
 use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
-use std::net::{IpAddr, SocketAddr};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 const INITIAL_BANDWIDTH_BPS: u64 = 20_000_000;
@@ -53,9 +116,43 @@ const PROBE_RTT_DURATION: Duration = Duration::from_millis(200);
 const QUEUEING_RTT_MARGIN: Duration = Duration::from_millis(10);
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Delivery samples smaller than this are treated as application-limited
-/// (keepalives, a handful of packets between RPC polls): like BBR's
+/// (keepalives, a handful of packets between feed samples): like BBR's
 /// app-limited filtering, they must not drag the bandwidth estimate down.
 const MIN_DELIVERY_SAMPLE_BYTES: u64 = 8 * 1024;
+/// A pending send older than this can no longer tell us anything useful about
+/// the round trip (the path was idle, or the peer is answering something much
+/// older), so it produces no inbound RTT sample.
+const INBOUND_RTT_HORIZON: Duration = Duration::from_secs(1);
+/// Samples below this are indistinguishable from timer and syscall noise.
+const MIN_INBOUND_RTT_SAMPLE: Duration = Duration::from_micros(500);
+/// Minimum quiet period on the inbound path before a send may be paired with
+/// the next datagram from that peer. Under continuous two-way traffic the
+/// datagram that arrives was almost certainly generated long before (or
+/// answers a much older datagram of ours), so pairing it with the *latest*
+/// send would fabricate a tiny RTT and collapse the BDP estimate. Requiring
+/// the path to have been silent for a round-trip interval keeps sampling to
+/// the request/response pattern it can actually read.
+const INBOUND_RTT_QUIET_FLOOR: Duration = Duration::from_millis(100);
+/// An inbound sample below this fraction of the current `min_rtt` is not
+/// trusted on its own: it is either a genuinely shorter path (handover, route
+/// change) or a datagram that happened to arrive right after ours.
+const INBOUND_RTT_PLAUSIBLE_FRACTION: f64 = 0.5;
+/// Consecutive plausible-but-suspiciously-low samples needed before one may
+/// lower `min_rtt`. Three independent round trips is enough to distinguish a
+/// new path from a coincidence.
+const INBOUND_RTT_CONFIRMATIONS: u32 = 3;
+/// Startup fairness: leave Startup when the queue this pacer built is visible
+/// as a standing RTT increase for this many consecutive rounds. BBRv3's own
+/// Startup exit waits for a bandwidth plateau, which on a shared bottleneck
+/// means up to three rounds of queue for every co-flow; the real-time BBR
+/// variants instead add a delay-based exit (Hystart++-like), which is what
+/// this threshold implements.
+const STARTUP_QUEUEING_RTT_FACTOR: f64 = 1.25;
+const STARTUP_QUEUE_ROUNDS: u32 = 2;
+/// Hard fairness cap on how long any single path may stay in Startup: a path
+/// that never plateaus, or that hides growth behind progressive queueing,
+/// must not ramp forever.
+const STARTUP_MAX_DURATION: Duration = Duration::from_secs(2);
 /// BBRv3 tolerates up to 2% loss per round before treating loss as a
 /// congestion signal worth a multiplicative decrease.
 const LOSS_THRESHOLD: f64 = 0.02;
@@ -120,6 +217,18 @@ pub(crate) struct TitaniumController {
     probe_cycle: usize,
     probe_rtt_until: Option<Instant>,
     next_send: Option<Instant>,
+    /// When the first data datagram of a quiet period was handed to the
+    /// socket. Consumed by the next inbound datagram to produce an RTT sample.
+    outbound_at: Option<Instant>,
+    /// When the last authenticated inbound datagram arrived, used to decide
+    /// whether the path is quiet enough to pair a send with a response.
+    last_inbound_at: Option<Instant>,
+    /// Consecutive inbound samples far below `min_rtt`, awaiting confirmation.
+    low_rtt_samples: u32,
+    /// Consecutive Startup rounds that observed a queueing-level RTT.
+    startup_queue_rounds: u32,
+    /// When the controller entered Startup, for the fairness duration cap.
+    startup_started: Instant,
 }
 
 impl TitaniumController {
@@ -143,6 +252,11 @@ impl TitaniumController {
             probe_cycle: 0,
             probe_rtt_until: None,
             next_send: None,
+            outbound_at: None,
+            last_inbound_at: None,
+            low_rtt_samples: 0,
+            startup_queue_rounds: 0,
+            startup_started: now,
         };
         controller.update_rates();
         controller
@@ -188,9 +302,10 @@ impl TitaniumController {
         self.update_rates();
     }
 
-    /// Incorporate a new handshake RTT sample. Repeated observations of the
-    /// same awgtun value are idempotent, which matters because timers run at
-    /// a fixed cadence while a handshake RTT remains valid.
+    /// Incorporate a new RTT sample, whether it came from a handshake or from
+    /// an inbound datagram. Repeated observations of the same awgtun value are
+    /// idempotent, which matters because timers run at a fixed cadence while a
+    /// handshake RTT remains valid.
     pub(crate) fn on_rtt(&mut self, rtt: Duration, now: Instant) {
         if rtt.is_zero() {
             return;
@@ -233,6 +348,73 @@ impl TitaniumController {
             }
         }
         self.update_rates();
+    }
+
+    /// Record that a data datagram for this endpoint is being handed to the
+    /// socket. Only the first send after the inbound path went quiet opens a
+    /// sampling opportunity, so a bulk run of sends cannot keep resetting the
+    /// timestamp the next inbound datagram is measured against.
+    pub(crate) fn on_send(&mut self, now: Instant) {
+        if self.outbound_at.is_some() {
+            return;
+        }
+        let quiet = self
+            .last_inbound_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= self.quiet_interval());
+        if quiet {
+            self.outbound_at = Some(now);
+        }
+    }
+
+    /// How long the inbound path must have been silent before a send counts as
+    /// a round-trip opportunity.
+    fn quiet_interval(&self) -> Duration {
+        self.min_rtt
+            .unwrap_or(INBOUND_RTT_QUIET_FLOOR)
+            .max(INBOUND_RTT_QUIET_FLOOR)
+    }
+
+    /// Fold an authenticated inbound datagram from this endpoint into the RTT
+    /// model.
+    ///
+    /// This is opportunistic sampling, not ACK clocking: the peer may be
+    /// answering the datagram we sent, an earlier one, or sending traffic of
+    /// its own. Two rules keep that honest. Only a send that follows a quiet
+    /// inbound period opens an opportunity (see `on_send`), so sustained
+    /// two-way traffic produces no samples at all rather than tiny ones; and
+    /// the opportunity is consumed by the first datagram back, so a burst of
+    /// returns cannot flood the queueing detector. What remains is an *upper*
+    /// bound on the round trip, which is what the `min_rtt` filter wants;
+    /// samples far *below* the current estimate are held for confirmation
+    /// instead of being trusted.
+    pub(crate) fn on_inbound(&mut self, now: Instant) {
+        let sent_at = self.outbound_at.take();
+        self.last_inbound_at = Some(now);
+        let Some(sent_at) = sent_at else {
+            return;
+        };
+        let sample = now.saturating_duration_since(sent_at);
+        if sample < MIN_INBOUND_RTT_SAMPLE || sample > INBOUND_RTT_HORIZON {
+            return;
+        }
+
+        let plausible = self.min_rtt.is_none_or(|minimum| {
+            sample.as_secs_f64() >= minimum.as_secs_f64() * INBOUND_RTT_PLAUSIBLE_FRACTION
+        });
+        if plausible {
+            self.low_rtt_samples = 0;
+            self.on_rtt(sample, now);
+            return;
+        }
+
+        self.low_rtt_samples = self.low_rtt_samples.saturating_add(1);
+        if self.low_rtt_samples >= INBOUND_RTT_CONFIRMATIONS {
+            self.low_rtt_samples = 0;
+            // `on_rtt` only lowers `min_rtt`, so a confirmed short path
+            // replaces the old estimate while a confirmed coincidence that
+            // is merely *lower than the last sample* cannot inflate it.
+            self.on_rtt(sample, now);
+        }
     }
 
     /// Apply an autonomous loss response. Loss at or below the BBRv3
@@ -307,7 +489,35 @@ impl TitaniumController {
                 } else {
                     self.startup_low_rounds = self.startup_low_rounds.saturating_add(1);
                 }
-                if self.startup_low_rounds >= 3 {
+
+                // Fairness: Startup is the phase that hurts co-flows, because
+                // the queue it builds is what a loss-based competitor reads as
+                // congestion. Two rounds of a standing RTT increase mean the
+                // pipe is already full and the rest of the exponential ramp
+                // would only deepen that queue.
+                let queueing = match (self.last_rtt, self.min_rtt) {
+                    (Some(rtt), Some(minimum)) => {
+                        rtt.as_secs_f64() >= minimum.as_secs_f64() * STARTUP_QUEUEING_RTT_FACTOR
+                    }
+                    _ => false,
+                };
+                self.startup_queue_rounds = if queueing {
+                    self.startup_queue_rounds.saturating_add(1)
+                } else {
+                    0
+                };
+
+                let expired =
+                    now.saturating_duration_since(self.startup_started) >= STARTUP_MAX_DURATION;
+
+                if self.startup_low_rounds >= 3
+                    || self.startup_queue_rounds >= STARTUP_QUEUE_ROUNDS
+                    || expired
+                {
+                    // Drain first: the queue this pacer built has to leave
+                    // before the first ProbeBW up-probe adds to it. The next
+                    // ProbeBW cycle starts with the 1.25 gain, so an early
+                    // exit costs one round rather than the whole ramp.
                     self.state = TitaniumState::Drain;
                 }
             }
@@ -482,9 +692,9 @@ impl TitaniumPeer {
         }
     }
 
-    /// Incorporate one RPC pacing sample: the delivered bytes and elapsed
-    /// window are derived by the `GetPeerPacingStats` endpoint, so this
-    /// only forwards them (plus RTT and loss) to the controller.
+    /// Incorporate one delivery window from the pacing feed: the delivered
+    /// bytes and elapsed time are derived by the consumer's own `DeltaTracker`,
+    /// so this only forwards them (plus RTT and loss) to the controller.
     fn observe(
         &mut self,
         delivered_bytes: u64,
@@ -514,40 +724,62 @@ impl TitaniumPeer {
     }
 }
 
-/// Reassemble a peer endpoint from the textual IP and port carried by an RPC
-/// pacing sample. Constructing the address (rather than parsing a joined
-/// string) keeps IPv6 endpoints unambiguous.
-fn endpoint_from_rpc(ip: &str, port: u32) -> Option<SocketAddr> {
-    let ip: IpAddr = ip.parse().ok()?;
-    let port = u16::try_from(port).ok()?;
-    Some(SocketAddr::new(ip, port))
-}
-
-/// Titanium's shared entry point: per-endpoint asynchronous pacing used by
-/// all engine tasks. Handshake and cookie control datagrams stay outside it.
+/// Titanium's shared entry point: per-endpoint pacing used by all engine
+/// tasks. Handshake and cookie control datagrams stay outside it.
+///
+/// The pacer never awaits the network for its feedback: the engine publishes
+/// counters into a [`PacingFeed`] and [`TitaniumPacer::pump`] folds that
+/// in-process snapshot into the controllers straight from the timer tick.
 pub(crate) struct TitaniumPacer {
     peers: Mutex<HashMap<SocketAddr, TitaniumPeer>>,
+    /// Titanium's own delivered/elapsed baseline over the feed. Kept private
+    /// so the external RPC view cannot consume the window it sees.
+    deltas: Mutex<DeltaTracker>,
 }
 
 impl TitaniumPacer {
     pub(crate) fn new() -> Self {
         Self {
             peers: Mutex::new(HashMap::new()),
+            deltas: Mutex::new(DeltaTracker::new()),
         }
     }
 
-    pub(crate) async fn wait(&self, endpoint: SocketAddr, bytes: usize) {
-        let delay = {
-            let now = Instant::now();
-            let mut peers = self.peers.lock();
-            peers
-                .entry(endpoint)
-                .or_insert_with(|| TitaniumPeer::new(now))
-                .controller
-                .reserve(bytes, now)
-        };
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+    /// Reserve a sending slot and report how long the caller should wait
+    /// before handing the datagram to the socket. Returning the delay instead
+    /// of sleeping lets the caller fill one pacing quantum with datagrams and
+    /// flush them in a single `sendmmsg`.
+    pub(crate) fn reserve(&self, endpoint: SocketAddr, bytes: usize, now: Instant) -> Duration {
+        let mut peers = self.peers.lock();
+        let peer = peers
+            .entry(endpoint)
+            .or_insert_with(|| TitaniumPeer::new(now));
+        peer.last_observation = now;
+        peer.controller.reserve(bytes, now)
+    }
+
+    /// Record that a datagram for `endpoint` was accepted by the socket, so the
+    /// next inbound datagram can supply an RTT sample.
+    pub(crate) fn on_send(&self, endpoint: SocketAddr, now: Instant) {
+        if let Some(peer) = self.peers.lock().get_mut(&endpoint) {
+            peer.controller.on_send(now);
+            peer.last_observation = now;
+        }
+    }
+
+    /// Fold an authenticated inbound datagram for `endpoint` into its RTT
+    /// model. Unknown endpoints are ignored: only a peer that has sent through
+    /// this pacer can have an outstanding send to pair the datagram with.
+    ///
+    /// This runs on the receive path for every authenticated datagram, so it
+    /// never waits for the pacer lock: if the send side is inside `reserve` or
+    /// the timer is publishing, this datagram simply contributes no sample.
+    /// Sampling is opportunistic by construction, so skipping one is free.
+    pub(crate) fn on_inbound(&self, endpoint: SocketAddr, now: Instant) {
+        if let Some(mut peers) = self.peers.try_lock() {
+            if let Some(peer) = peers.get_mut(&endpoint) {
+                peer.controller.on_inbound(now);
+            }
         }
     }
 
@@ -596,40 +828,37 @@ impl TitaniumPacer {
             .observe(delivered_bytes, elapsed, loss, rtt, now);
     }
 
-    /// Fetch per-peer pacing feedback through the loopback
-    /// `SessionService.GetPeerPacingStats` RPC and fold every sample into
-    /// its endpoint's controller. A failed call (e.g. the listener is
-    /// momentarily busy) simply skips this round: the last computed pacing
-    /// rate stays in effect and the next poll retries.
-    pub(crate) async fn poll_rpc(&self, client: &SessionServiceClient<HttpClient>) {
-        let Ok(response) = client
-            .get_peer_pacing_stats(GetPeerPacingStatsRequest {
-                ..Default::default()
-            })
-            .await
-        else {
-            return;
-        };
-        let now = Instant::now();
-        for peer in response.into_owned().peers {
-            let Some(endpoint) = endpoint_from_rpc(&peer.endpoint_ip, peer.endpoint_port) else {
-                continue;
-            };
+    /// Fold the current lock-free feed snapshot into every controller.
+    ///
+    /// This replaces the loopback `GetPeerPacingStats` poll an earlier revision
+    /// performed: no HTTP request, no protobuf round trip, no task wakeup, and
+    /// no shared baseline with the external RPC clients. Slots that the timer
+    /// is rewriting right now are simply skipped for this tick.
+    pub(crate) fn pump(&self, feed: &PacingFeed, now: Instant) {
+        let mut deltas = self.deltas.lock();
+        let mut active: HashSet<[u8; 32]> = HashSet::new();
+        feed.for_each(|sample| {
+            active.insert(sample.public_key);
+            let delta = deltas.observe(&sample, now);
             self.observe_sample(
-                endpoint,
-                peer.delivered_bytes,
-                Duration::from_millis(peer.elapsed_ms),
-                peer.loss,
-                peer.rtt_ms,
+                delta.endpoint,
+                delta.delivered_bytes,
+                delta.elapsed,
+                delta.loss,
+                delta.rtt.map(|rtt| rtt.as_millis().min(u128::from(u32::MAX)) as u32),
                 now,
             );
-        }
+        });
+        // Peers removed from the configuration or replaced after roaming must
+        // not keep a baseline entry forever.
+        deltas.retain(&active);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pacing::RawPacingSample;
 
     #[test]
     fn reservations_allow_only_a_bounded_quantum_burst() {
@@ -914,17 +1143,176 @@ mod tests {
     }
 
     #[test]
-    fn rpc_endpoints_parse_for_both_families_and_reject_garbage() {
+    fn the_lock_free_feed_drives_the_peer_controller() {
+        let now = Instant::now();
+        let endpoint: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let pacer = TitaniumPacer::new();
+        let feed = PacingFeed::new();
+        let sample = RawPacingSample {
+            public_key: [1; 32],
+            endpoint,
+            rx_bytes: 1_000,
+            loss: 0.0,
+            rtt_ms: Some(20),
+        };
+
+        feed.publish(&[sample]);
+        // The first pump only establishes the delivered/elapsed baseline.
+        pacer.pump(&feed, now);
+        let initial = pacer.peers.lock()[&endpoint].controller.pacing_bps;
+
+        feed.publish(&[RawPacingSample {
+            rx_bytes: 5_000_000,
+            ..sample
+        }]);
+        pacer.pump(&feed, now + Duration::from_secs(1));
+
+        let peers = pacer.peers.lock();
+        assert!(peers[&endpoint].controller.pacing_bps > initial);
         assert_eq!(
-            endpoint_from_rpc("192.0.2.1", 51820),
-            Some("192.0.2.1:51820".parse().unwrap())
+            peers[&endpoint].controller.min_rtt,
+            Some(Duration::from_millis(20))
         );
-        assert_eq!(
-            endpoint_from_rpc("2001:db8::1", 51820),
-            Some("[2001:db8::1]:51820".parse().unwrap())
-        );
-        assert_eq!(endpoint_from_rpc("not-an-ip", 51820), None);
-        assert_eq!(endpoint_from_rpc("192.0.2.1", 70_000), None);
+    }
+
+    #[test]
+    fn inbound_traffic_supplies_rtt_samples() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        assert_eq!(controller.min_rtt, None);
+
+        // One send, one authenticated datagram back: a round-trip opportunity.
+        controller.on_send(now);
+        controller.on_inbound(now + Duration::from_millis(35));
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(35)));
+
+        // The sample is consumed by that first datagram, so a burst of
+        // further inbound traffic does not keep re-arming the estimator.
+        controller.on_inbound(now + Duration::from_millis(36));
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(35)));
+    }
+
+    #[test]
+    fn inbound_samples_beyond_the_horizon_are_ignored() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.on_send(now);
+        controller.on_inbound(now + INBOUND_RTT_HORIZON + Duration::from_millis(1));
+        assert_eq!(controller.min_rtt, None);
+    }
+
+    #[test]
+    fn an_implausibly_low_inbound_sample_needs_confirmation() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.on_rtt(Duration::from_millis(100), now);
+
+        // A datagram that arrived 2 ms after our send cannot be an answer on a
+        // 100 ms path; one such sample must not collapse min_rtt (and with it
+        // the BDP window). Each attempt follows a quiet inbound period, so
+        // every one of them is a genuine (if implausible) sample.
+        let mut at = now;
+        for _ in 0..INBOUND_RTT_CONFIRMATIONS - 1 {
+            at += Duration::from_millis(200);
+            controller.on_send(at);
+            controller.on_inbound(at + Duration::from_millis(2));
+            assert_eq!(controller.min_rtt, Some(Duration::from_millis(100)));
+        }
+
+        // The third independent low sample is a path change, not a
+        // coincidence: adopt it.
+        at += Duration::from_millis(200);
+        controller.on_send(at);
+        controller.on_inbound(at + Duration::from_millis(2));
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn busy_two_way_traffic_produces_no_inbound_rtt_samples() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.on_rtt(Duration::from_millis(50), now);
+
+        // Our sends and the peer's datagrams interleave every millisecond: the
+        // datagram that comes back was generated before (or answers an older
+        // datagram than) the send it would be measured against, so it must not
+        // become a sample. At most the very first opportunity - opened before
+        // any inbound datagram had ever been seen - may be counted.
+        let mut at = now;
+        for _ in 0..20 {
+            controller.on_send(at);
+            at += Duration::from_millis(1);
+            controller.on_inbound(at);
+            at += Duration::from_millis(1);
+        }
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(50)));
+        assert!(controller.low_rtt_samples <= 1);
+    }
+
+    #[test]
+    fn a_confirmed_low_sample_only_lowers_min_rtt_once_per_confirmation() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.on_rtt(Duration::from_millis(100), now);
+
+        // Three low samples, each measured after the path went quiet, confirm
+        // a shorter path.
+        let mut at = now;
+        for _ in 0..INBOUND_RTT_CONFIRMATIONS {
+            at += Duration::from_millis(200);
+            controller.on_send(at);
+            controller.on_inbound(at + Duration::from_millis(2));
+        }
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(2)));
+
+        // A later sample that is larger is measured, not adopted as the path
+        // minimum.
+        at += Duration::from_millis(200);
+        controller.on_send(at);
+        controller.on_inbound(at + Duration::from_millis(60));
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(2)));
+        assert_eq!(controller.last_rtt, Some(Duration::from_millis(60)));
+    }
+
+    #[test]
+    fn startup_leaves_early_when_its_own_queue_becomes_visible() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.min_rtt = Some(Duration::from_millis(20));
+        controller.last_rtt = Some(Duration::from_millis(30));
+
+        // One round of a 1.5x standing RTT is not enough (jitter exists).
+        controller.tick(now + ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Startup);
+
+        // Two consecutive rounds are: stop deepening the queue that co-flows
+        // read as congestion.
+        controller.tick(now + 2 * ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Drain);
+    }
+
+    #[test]
+    fn startup_without_queue_keeps_ramping() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.min_rtt = Some(Duration::from_millis(20));
+        controller.last_rtt = Some(Duration::from_millis(20));
+        controller.bottleneck_bps = 100_000_000;
+
+        controller.tick(now + ROUND_DURATION);
+        controller.tick(now + 2 * ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Startup);
+        assert_eq!(controller.startup_queue_rounds, 0);
+    }
+
+    #[test]
+    fn startup_is_capped_in_time_even_without_a_plateau() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        // A path whose bandwidth estimate keeps growing by a quarter every
+        // round would otherwise ramp indefinitely.
+        controller.tick(now + STARTUP_MAX_DURATION + Duration::from_millis(1));
+        assert_eq!(controller.state, TitaniumState::Drain);
     }
 
     #[test]
