@@ -73,6 +73,12 @@ pub(crate) const STREAM_QUANTUM: i64 = 16 * 1024;
 /// of to memory growth.
 pub(crate) const MAX_STREAMS: usize = 256;
 
+// A quantum has to cover a handful of ordinary datagrams and still fit several
+// times inside one stream's window; otherwise the round robin degenerates into
+// per-packet alternation, or the window turns into a per-round cap.
+const _: () = assert!(STREAM_QUANTUM >= 8 * 1024);
+const _: () = assert!(STREAM_QUANTUM as usize * 2 <= STREAM_WINDOW_BYTES);
+
 /// Identity of a HYDRA stream's inner flow: IP protocol plus transport ports.
 ///
 /// The classification is deliberately coarse. It is read from the *inner* IPv4
@@ -476,13 +482,5 @@ mod tests {
         let titanium = TitaniumPacer::new();
         let hydra = HydraScheduler::new();
         assert!(matches!(hydra.select(&titanium, now), Selection::Idle));
-    }
-
-    /// `STREAM_QUANTUM` must stay a sane multiple of an ordinary datagram, or
-    /// the round robin degenerates into per-packet alternation.
-    #[test]
-    fn the_quantum_covers_a_handful_of_datagrams() {
-        assert!(STREAM_QUANTUM >= 8 * 1200);
-        assert!((STREAM_QUANTUM as usize) < STREAM_WINDOW_BYTES);
     }
 }
