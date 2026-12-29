@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Red background for the "add config" FAB (pressed/focused is darker red). -->
-<selector xmlns:android="http://schemas.android.com/apk/res/android">
-    <item android:color="@color/add_config_fab_pressed" android:state_pressed="true" />
-    <item android:color="@color/add_config_fab_pressed" android:state_focused="true" />
-    <item android:color="@color/add_config_fab" />
-</selector>
