@@ -1,4 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::{FlowKey, HydraScheduler, Selection};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -38,6 +39,12 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+// HYDRA's drainer never sleeps longer than one pacing quantum before looking at
+// the streams again: a datagram queued by another task is already in the
+// scheduler, and a stream that is due sooner must not wait behind this
+// stream's longer deadline. One quantum matches Titanium's own granularity, so
+// the extra wakeups are noise next to the timer tick.
+const DRAIN_SLEEP_CAP: Duration = Duration::from_millis(5);
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -58,9 +65,14 @@ struct EngineState {
     rate_limiter: Arc<RateLimiter>,
 }
 
-struct NetworkPacket {
-    bytes: Bytes,
-    endpoint: SocketAddr,
+/// One datagram the engine wants on the wire, and the HYDRA stream it belongs
+/// to. `pub(crate)` because the multiplexer in [`crate::hydra`] owns the queue.
+#[derive(Debug)]
+pub(crate) struct NetworkPacket {
+    pub(crate) bytes: Bytes,
+    pub(crate) endpoint: SocketAddr,
+    /// Inner flow this datagram belongs to; see [`FlowKey`].
+    pub(crate) flow: FlowKey,
 }
 
 #[derive(Default)]
@@ -456,6 +468,8 @@ struct SocketSet {
     v6: Option<Arc<UdpSocket>>,
     amnezia: Amnezia3Config,
     titanium: Arc<TitaniumPacer>,
+    // HYDRA multiplexes the inner flows of every peer over these sockets.
+    hydra: Arc<HydraScheduler>,
     // Lock-free counters the engine timer publishes and Titanium folds into
     // its controllers on the same tick.
     pacing_feed: Arc<PacingFeed>,
@@ -515,6 +529,7 @@ async fn run_engine(
         v6: udp6,
         amnezia,
         titanium: Arc::new(TitaniumPacer::new()),
+        hydra: Arc::new(HydraScheduler::new()),
         pacing_feed,
     };
     let _ = startup.send(Ok(()));
@@ -724,6 +739,9 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
     let Some(destination) = Tunn::dst_address(packet) else {
         return Vec::new();
     };
+    // The inner 5-tuple decides which HYDRA stream this traffic joins; the
+    // encapsulated bytes are untouched.
+    let flow = FlowKey::from_inner_packet(packet);
 
     let mut state = state.lock();
     let Some(peer_index) = select_route(&state.routes, destination) else {
@@ -736,7 +754,7 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
             let packet = Bytes::copy_from_slice(packet);
             let mut queued = drain_peer_queue(&mut peer.tunnel);
             queued.push(packet);
-            network_packets(endpoint, queued)
+            network_packets_for_flow(endpoint, queued, flow)
         }
         _ => Vec::new(),
     }
@@ -994,13 +1012,28 @@ fn drain_peer_queue(tunnel: &mut Tunn) -> Vec<Bytes> {
     packets
 }
 
+/// Datagrams the engine produced for itself (timer output, queued handshake or
+/// keepalive drain): they share one stream per endpoint.
 fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<NetworkPacket> {
+    network_packets_for_flow(endpoint, packets, FlowKey::CONTROL)
+}
+
+/// Datagrams produced from an inner packet: they join that inner flow's stream.
+fn network_packets_for_flow(
+    endpoint: Option<SocketAddr>,
+    packets: Vec<Bytes>,
+    flow: FlowKey,
+) -> Vec<NetworkPacket> {
     let Some(endpoint) = endpoint else {
         return Vec::new();
     };
     packets
         .into_iter()
-        .map(|bytes| NetworkPacket { bytes, endpoint })
+        .map(|bytes| NetworkPacket {
+            bytes,
+            endpoint,
+            flow,
+        })
         .collect()
 }
 
@@ -1018,7 +1051,8 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
         })
 }
 
-/// Send every datagram the engine produced, one datagram at a time.
+/// Send every datagram the engine produced through HYDRA, one datagram at a
+/// time.
 ///
 /// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
 /// answers how long the caller may wait, and that wait happens here, right
@@ -1031,21 +1065,81 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
 /// jitter hits exactly the flows pacing exists to protect, so the syscalls are
 /// the cheaper thing to spend.
 ///
-/// Control datagrams (handshakes, cookies) skip the pacing wait as before, and
-/// every datagram is handed to the socket in the order the engine produced it.
+/// Data datagrams enter [`HydraScheduler`], which multiplexes the peers' inner
+/// flows: the next datagram is the one whose pacing deadline comes first, so a
+/// paced stream never holds another stream's datagram back, and streams that
+/// are due together take turns by weight. Control datagrams (handshakes,
+/// cookies) skip both the multiplexer and the pacing wait, because a stream
+/// backlog must never delay them.
 async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
+    let mut scheduled = Vec::with_capacity(packets.len());
     for packet in packets {
-        if !is_control_packet(&sockets.amnezia, &packet.bytes) {
+        if is_control_packet(&sockets.amnezia, &packet.bytes) {
+            if let Some(socket) = sockets.for_address(packet.endpoint) {
+                send_single(&socket, &packet, &sockets.titanium).await;
+            }
+        } else {
+            scheduled.push(packet);
+        }
+    }
+
+    if scheduled.is_empty() {
+        return;
+    }
+
+    // Queue before taking the gate. A datagram is then visible to whichever
+    // task ends up draining, so a producer that is stuck in its own pacing
+    // wait cannot keep another producer's datagram out of the scheduler - the
+    // cross-task half of HYDRA's no-head-of-line-blocking property.
+    for packet in scheduled {
+        if let Err(overflow) = sockets.hydra.enqueue(packet) {
+            // The stream's window is full (or the stream table is): send this
+            // one directly rather than dropping it or growing a queue without
+            // bound. Pacing still applies, because the wait lives on this path
+            // too.
             let delay = sockets
                 .titanium
-                .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
+                .reserve(overflow.endpoint, overflow.bytes.len(), Instant::now());
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
             }
+            if let Some(socket) = sockets.for_address(overflow.endpoint) {
+                send_single(&socket, &overflow, &sockets.titanium).await;
+            }
         }
+    }
 
-        if let Some(socket) = sockets.for_address(packet.endpoint) {
-            send_single(&socket, &packet, &sockets.titanium).await;
+    // One drainer per engine: the gate makes the set of streams stable while it
+    // picks between them. Everything queued (by any task) leaves this loop, and
+    // a producer that loses the gate re-checks after it acquires it, so no
+    // datagram is left behind.
+    let _drain = sockets.hydra.drain_gate().await;
+
+    loop {
+        match sockets.hydra.select(&sockets.titanium, Instant::now()) {
+            Selection::Idle => break,
+            Selection::Wait(when) => {
+                let delay = when
+                    .saturating_duration_since(Instant::now())
+                    .min(DRAIN_SLEEP_CAP);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            Selection::Ready(packet) => {
+                // The scheduler picked the stream that is due first; the
+                // reservation is still Titanium's, and it advances that peer's
+                // schedule by exactly this datagram.
+                let delay = sockets
+                    .titanium
+                    .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(socket) = sockets.for_address(packet.endpoint) {
+                    send_single(&socket, &packet, &sockets.titanium).await;
+                }
+            }
         }
     }
 }
@@ -1144,18 +1238,22 @@ mod tests {
                 NetworkPacket {
                     bytes: Bytes::from_static(b"one"),
                     endpoint: first_endpoint,
+                    flow: FlowKey::CONTROL,
                 },
                 NetworkPacket {
                     bytes: Bytes::from_static(b"two"),
                     endpoint: second_endpoint,
+                    flow: FlowKey::CONTROL,
                 },
                 NetworkPacket {
                     bytes: Bytes::from_static(b"three"),
                     endpoint: first_endpoint,
+                    flow: FlowKey::CONTROL,
                 },
                 NetworkPacket {
                     bytes: Bytes::from_static(b"four"),
                     endpoint: second_endpoint,
+                    flow: FlowKey::CONTROL,
                 },
             ];
 
@@ -1194,6 +1292,7 @@ mod tests {
             let packet = NetworkPacket {
                 bytes: Bytes::from_static(b"solo"),
                 endpoint,
+                flow: FlowKey::CONTROL,
             };
             let titanium = TitaniumPacer::new();
 

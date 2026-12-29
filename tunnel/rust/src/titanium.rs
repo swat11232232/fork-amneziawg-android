@@ -81,6 +81,17 @@
 //! still one `send_to` per datagram, just without a wait - and control
 //! datagrams (handshakes, cookies) bypass the pacer entirely.
 //!
+//! ## Multiplexed streams above the pacer
+//!
+//! Streams are multiplexed *above* Titanium, not inside it. HYDRA
+//! (`crate::hydra`) asks [`TitaniumPacer::next_eligible`] when each queued
+//! stream may send, picks the earliest one, and only then commits that
+//! datagram's reservation with [`TitaniumPacer::reserve`]. Titanium therefore
+//! stays the single per-peer rate authority - one schedule, one bandwidth model
+//! per endpoint - while the scheduler holds no pacing state of its own, and a
+//! stream that is waiting on its interval cannot hold back another stream whose
+//! deadline has already passed.
+//!
 //! ## Model details
 //!
 //! The model follows the kernel BBR / draft-ietf-ccwg-bbr (BBRv3) shape
@@ -558,13 +569,38 @@ impl TitaniumController {
         };
         self.next_send = Some(start + interval);
         let delay = start.saturating_duration_since(now);
-        let quantum_window = PACING_QUANTUM_TIME
-            .min(duration_for_bytes(PACING_MAX_BURST_BYTES, self.pacing_bps));
-        if delay <= quantum_window {
+        if delay <= self.quantum_window() {
             Duration::ZERO
         } else {
             delay
         }
+    }
+
+    /// When a reservation made now would be released immediately, without
+    /// consuming one. HYDRA asks this for every queued stream so it can pick
+    /// the stream that is due first instead of sleeping behind another
+    /// stream's interval; the reservation itself still happens once, in
+    /// [`TitaniumController::reserve`], for the datagram that is actually sent.
+    pub(crate) fn next_eligible(&self, now: Instant) -> Instant {
+        let Some(next) = self.next_send else {
+            return now;
+        };
+        if next <= now {
+            return now;
+        }
+        let window = self.quantum_window();
+        match next.checked_duration_since(now) {
+            // `next - window` cannot precede `now`, because the delay is
+            // strictly larger than the window here.
+            Some(delay) if delay > window => next - window,
+            _ => now,
+        }
+    }
+
+    /// The pacing quantum: the bounded amount of traffic this controller lets
+    /// out ahead of schedule to absorb `tokio::sleep` granularity.
+    fn quantum_window(&self) -> Duration {
+        PACING_QUANTUM_TIME.min(duration_for_bytes(PACING_MAX_BURST_BYTES, self.pacing_bps))
     }
 
     /// One feedback round. BBR rounds are ACK-clocked; here rounds are
@@ -766,6 +802,21 @@ impl TitaniumPacer {
         if let Some(peer) = self.peers.lock().get_mut(&endpoint) {
             peer.controller.on_send(now);
             peer.last_observation = now;
+        }
+    }
+
+    /// When the next datagram for `endpoint` may be handed to the socket
+    /// without waiting, without consuming a reservation. Unknown endpoints are
+    /// eligible immediately: their controller does not exist yet, and
+    /// [`TitaniumPacer::reserve`] will create it at the front of its schedule.
+    ///
+    /// HYDRA (see `crate::hydra`) uses this to order streams by pacing deadline
+    /// rather than by arrival, which is what removes head-of-line blocking
+    /// between a paced stream and an idle one.
+    pub(crate) fn next_eligible(&self, endpoint: SocketAddr, now: Instant) -> Instant {
+        match self.peers.lock().get(&endpoint) {
+            Some(peer) => peer.controller.next_eligible(now),
+            None => now,
         }
     }
 
