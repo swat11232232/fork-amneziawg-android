@@ -165,12 +165,17 @@ jobs:
               raise SystemExit(0)
 
           lines = log_path.read_text(errors="replace").splitlines()
-          pattern = re.compile(r"^(warning|error)(\[|:)|clippy::")
+          # `--message-format short` prints one line per diagnostic as
+          # "path:line:col: warning: ...", so match the severity anywhere in
+          # the line; bare summaries ("generated N warnings") are noise.
+          pattern = re.compile(r": (warning|error)(\[|:)")
           findings = []
           seen = set()
           for line in lines:
               stripped = line.strip()
               if not pattern.search(stripped) or stripped in seen:
+                  continue
+              if re.match(r"^\S+: \`.*\` .*generated \d+ warning", stripped):
                   continue
               seen.add(stripped)
               findings.append(stripped)
