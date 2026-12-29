@@ -68,16 +68,15 @@
 //! 1.25 up-probe anyway, so a spurious exit costs a round and does not lock
 //! the pacer into a low rate.
 //!
-//! ## One quantum, one syscall
+//! ## One quantum, one send
 //!
 //! Pacing and transmission are separated on purpose. The pacer answers "how
 //! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine's UDP
-//! adapter coalesces everything that is ready within that same pacing quantum
-//! into a single `sendmmsg` (see `engine::send_network_packets`). That
-//! batching does not depend on Titanium being in any particular state: it is a
-//! property of the adapter, so a run where nothing is ever delayed coalesces a
-//! whole tick's worth of datagrams just as well, and control datagrams
-//! (handshakes, cookies) always bypass both the pacer and the batch.
+//! adapter sleeps for that delay before sending each datagram, so the pacing
+//! quantum bounds how often a peer is fed. The batching-free adapter does not
+//! depend on Titanium being in any particular state: a run where nothing is
+//! ever delayed still paces each datagram the same way, and control datagrams
+//! (handshakes, cookies) always bypass the pacer.
 //!
 //! ## Model details
 //!
@@ -747,8 +746,7 @@ impl TitaniumPacer {
 
     /// Reserve a sending slot and report how long the caller should wait
     /// before handing the datagram to the socket. Returning the delay instead
-    /// of sleeping lets the caller fill one pacing quantum with datagrams and
-    /// flush them in a single `sendmmsg`.
+    /// of sleeping lets the caller pace each datagram by the same quantum.
     pub(crate) fn reserve(&self, endpoint: SocketAddr, bytes: usize, now: Instant) -> Duration {
         let mut peers = self.peers.lock();
         let peer = peers
