@@ -54,7 +54,7 @@
 
 use crate::hydra::{decode_varint, encode_varint};
 use std::collections::{BTreeMap, HashMap};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 // Representation tags in the top two bits of the first byte.
 const REP_INDEXED: u8 = 0b00 << 6;
@@ -332,8 +332,8 @@ fn parse_ipv6(packet: &[u8]) -> Option<ParsedIp<'_>> {
 /// AllowedIPs check after WPACK decoding.
 pub(crate) fn packet_source_address(packet: &[u8]) -> Option<IpAddr> {
     match packet.first()? >> 4 {
-        4 if packet.len() >= 16 => Some(IpAddr::V4(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
-        6 if packet.len() >= 24 => Some(IpAddr::V6(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
+        4 if packet.len() >= 16 => Some(IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?))),
+        6 if packet.len() >= 24 => Some(IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?))),
         _ => None,
     }
 }

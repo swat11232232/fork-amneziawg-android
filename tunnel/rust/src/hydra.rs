@@ -56,7 +56,7 @@
 //! them, so HYDRA must be enabled on both ends (see `config.rs`).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// QUIC stream id (RFC 9000 §2.1): the two low bits encode initiator and
 /// directionality. HYDRA only allocates the client-initiated bidirectional
@@ -136,8 +136,8 @@ pub(crate) fn flow_key(packet: &[u8]) -> Option<FlowKey> {
             let protocol = packet[9];
             let (src_port, dst_port) = ports_at(packet, ihl, protocol);
             Some(FlowKey {
-                src: IpAddr::V4(<[u8; 4]>::try_from(&packet[12..16]).ok()?),
-                dst: IpAddr::V4(<[u8; 4]>::try_from(&packet[16..20]).ok()?),
+                src: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
+                dst: IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&packet[16..20]).ok()?)),
                 protocol,
                 src_port,
                 dst_port,
@@ -152,8 +152,8 @@ pub(crate) fn flow_key(packet: &[u8]) -> Option<FlowKey> {
             let protocol = packet[6];
             let (src_port, dst_port) = ports_at(packet, 40, protocol);
             Some(FlowKey {
-                src: IpAddr::V6(<[u8; 16]>::try_from(&packet[8..24]).ok()?),
-                dst: IpAddr::V6(<[u8; 16]>::try_from(&packet[24..40]).ok()?),
+                src: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
+                dst: IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&packet[24..40]).ok()?)),
                 protocol,
                 src_port,
                 dst_port,
