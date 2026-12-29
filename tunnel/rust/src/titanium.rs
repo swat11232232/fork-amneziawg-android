@@ -68,16 +68,17 @@
 //! 1.25 up-probe anyway, so a spurious exit costs a round and does not lock
 //! the pacer into a low rate.
 //!
-//! ## One quantum, one syscall
+//! ## One reservation, one datagram
 //!
 //! Pacing and transmission are separated on purpose. The pacer answers "how
-//! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine's UDP
-//! adapter coalesces everything that is ready within that same pacing quantum
-//! into a single `sendmmsg` (see `engine::send_network_packets`). That
-//! batching does not depend on Titanium being in any particular state: it is a
-//! property of the adapter, so a run where nothing is ever delayed coalesces a
-//! whole tick's worth of datagrams just as well, and control datagrams
-//! (handshakes, cookies) always bypass both the pacer and the batch.
+//! long may the caller wait" ([`TitaniumPacer::reserve`]) and HYDRA's sender
+//! task (`engine::hydra_sender`) sleeps that long before handing each data
+//! datagram to the socket through its own `send_to` - which also supplies the
+//! waiting when the socket buffer is full. That property does not depend on
+//! Titanium being in any particular state, and control datagrams (handshakes,
+//! cookies) always bypass the pacer entirely; the sendmmsg batching this
+//! module's docs used to describe was removed alongside HYDRA's introduction,
+//! because the multiplexer's ordered queues replaced everything it coalesced.
 //!
 //! ## Model details
 //!
@@ -746,9 +747,8 @@ impl TitaniumPacer {
     }
 
     /// Reserve a sending slot and report how long the caller should wait
-    /// before handing the datagram to the socket. Returning the delay instead
-    /// of sleeping lets the caller fill one pacing quantum with datagrams and
-    /// flush them in a single `sendmmsg`.
+    /// before handing the datagram to the socket. HYDRA's sender sleeps that
+    /// long and then sends the datagram through its own `send_to`.
     pub(crate) fn reserve(&self, endpoint: SocketAddr, bytes: usize, now: Instant) -> Duration {
         let mut peers = self.peers.lock();
         let peer = peers

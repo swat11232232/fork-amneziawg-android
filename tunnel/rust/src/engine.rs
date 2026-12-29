@@ -1,14 +1,16 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::{FlowSpec, HydraDatagram, HydraLimits, HydraMux, Priority, inspect_ip_packet};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
-use crate::titanium::TitaniumPacer;
 use crate::session::SessionMetadata;
+use crate::titanium::TitaniumPacer;
+use crate::wpack::WpackCodec;
 use awgtun::amnezia::{Amnezia3Config, FastRandom, RandomSource};
 use awgtun::noise::handshake::parse_handshake_anon;
 use awgtun::noise::rate_limiter::RateLimiter;
 use awgtun::noise::{Packet, PacketClassifier, Tunn, TunnResult};
 use awgtun::x25519::{PublicKey, StaticSecret};
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use parking_lot::Mutex;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
@@ -20,10 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
-use tokio::io::Interest;
-use tokio::net::UdpSocket;
-use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{Notify, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use zeroize::Zeroize;
@@ -39,6 +38,8 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+// HYDRA maintenance cadence: retiring idle inner-flow streams.
+const HYDRA_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(500);
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -57,17 +58,6 @@ struct EngineState {
     local_public_key: PublicKey,
     amnezia: Amnezia3Config,
     rate_limiter: Arc<RateLimiter>,
-}
-
-struct NetworkPacket {
-    bytes: Bytes,
-    endpoint: SocketAddr,
-}
-
-#[derive(Default)]
-struct PacketActions {
-    network: Vec<NetworkPacket>,
-    tunnel: Vec<Bytes>,
 }
 
 pub(crate) struct EngineRecord {
@@ -455,7 +445,6 @@ fn register_tun(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
 struct SocketSet {
     v4: Arc<UdpSocket>,
     v6: Option<Arc<UdpSocket>>,
-    amnezia: Amnezia3Config,
     titanium: Arc<TitaniumPacer>,
     // Lock-free counters the engine timer publishes and Titanium folds into
     // its controllers on the same tick.
@@ -470,6 +459,147 @@ impl SocketSet {
             self.v6.as_ref().map(Arc::clone)
         }
     }
+}
+
+/// HYDRA's shared egress handle: producers push into the multiplexer under a
+/// short critical section and never await on socket sends or pacing, so a
+/// bulk flow's backlog cannot stall TUN reads, handshake timers, or incoming
+/// packet processing. The sender task pops in scheduler order and transmits.
+///
+/// The WPACK codec pair lives under the same mutex as the multiplexer on
+/// purpose: a producer encodes a frame immediately before it is admitted, and
+/// the sender decodes a frame immediately after it is popped, both while
+/// holding this lock. Queue order then equals encode order equals decode
+/// order, which is the one property WPACK's dynamic table needs - the QPACK
+/// required-insert-count bookkeeping, adapted to a single ordered queue.
+///
+/// Lock order is always `state` before this mutex; the sender never locks
+/// `state` at all.
+struct HydraEgress {
+    inner: Mutex<EgressInner>,
+    notify: Notify,
+}
+
+struct EgressInner {
+    mux: HydraMux,
+    encoder: WpackCodec,
+    decoder: WpackCodec,
+}
+
+impl HydraEgress {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(EgressInner {
+                mux: HydraMux::new(HydraLimits::default()),
+                encoder: WpackCodec::new(),
+                decoder: WpackCodec::new(),
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Handshake init/response, cookie replies, keepalives, and the
+    /// pre-handshake I-packets/junk bundled with their initiation. Never
+    /// WPACK-compressed (junk is random by design, control is tiny) and never
+    /// paced: the control stream pops ahead of all data streams.
+    fn push_control_batch(&self, endpoint: SocketAddr, datagrams: Vec<Vec<u8>>) {
+        if datagrams.is_empty() {
+            return;
+        }
+        {
+            self.inner.lock().mux.push_control(endpoint, datagrams);
+        }
+        self.notify.notify_one();
+    }
+
+    /// One encapsulated data datagram, stored WPACK-compressed in its flow's
+    /// stream queue. `closing` is the inner TCP FIN/RST hint.
+    fn push_flow_datagram(
+        &self,
+        spec: FlowSpec,
+        endpoint: SocketAddr,
+        bytes: &[u8],
+        closing: bool,
+    ) {
+        {
+            let now = Instant::now();
+            let mut inner = self.inner.lock();
+            let frame = inner.encoder.encode(bytes);
+            let _ = inner.mux.push_data(spec, endpoint, frame, closing, now);
+        }
+        self.notify.notify_one();
+    }
+
+    /// A producer-side batch of data datagrams (awgtun's pre-session queue
+    /// drain), pushed one stream queue entry at a time in order.
+    fn push_flow_batch(&self, spec: FlowSpec, endpoint: SocketAddr, datagrams: Vec<Vec<u8>>) {
+        if datagrams.is_empty() {
+            return;
+        }
+        {
+            let now = Instant::now();
+            let mut inner = self.inner.lock();
+            for bytes in datagrams {
+                let frame = inner.encoder.encode(&bytes);
+                let _ = inner.mux.push_data(spec, endpoint, frame, false, now);
+            }
+        }
+        self.notify.notify_one();
+    }
+
+    /// Pops the next datagram in scheduler order, decoding data frames back
+    /// to the exact bytes their producer queued. A frame that fails to decode
+    /// (internal corruption - never observed, but the decoder is total) is
+    /// dropped rather than sent: nothing invalid may reach the wire.
+    fn pop_next(&self, now: Instant) -> Option<HydraDatagram> {
+        let mut inner = self.inner.lock();
+        let datagram = inner.mux.pop_next(now)?;
+        if datagram.is_control() {
+            return Some(datagram);
+        }
+        match inner.decoder.decode(&datagram.bytes) {
+            Ok(bytes) => {
+                datagram.bytes = bytes;
+                Some(datagram)
+            }
+            Err(error) => {
+                eprintln!(
+                    "[awg-rust] WPACK frame decode failed; dropping the queued datagram: {error}"
+                );
+                None
+            }
+        }
+    }
+
+    /// Retire idle flow streams.
+    fn tick(&self, now: Instant) {
+        self.inner.lock().mux.tick(now);
+    }
+
+    /// Local GOAWAY: stop opening brand-new flow streams (used on shutdown).
+    fn begin_drain(&self) {
+        self.inner.lock().mux.begin_drain();
+    }
+
+    /// Bytes currently held by admitted data streams, in their stored
+    /// (WPACK-compressed) form. Test-visible only.
+    #[cfg(test)]
+    fn data_pending_bytes(&self) -> usize {
+        self.inner.lock().mux.data_pending_bytes()
+    }
+}
+
+/// The spec for datagrams that cannot be attributed to an inner flow:
+/// unparseable packets and awgtun's pre-session queue drain. Urgency follows
+/// the RFC 9218 default with incremental sharing, one FIFO per peer.
+fn fallback_flow_spec(peer_index: usize) -> FlowSpec {
+    FlowSpec::fallback(
+        peer_index,
+        Priority {
+            urgency: 3,
+            incremental: true,
+        },
+    )
 }
 
 async fn run_engine(
@@ -510,33 +640,33 @@ async fn run_engine(
         }
     };
 
-    let amnezia = state.lock().amnezia.clone();
     let sockets = SocketSet {
         v4: udp4,
         v6: udp6,
-        amnezia,
         titanium: Arc::new(TitaniumPacer::new()),
         pacing_feed,
     };
+    let egress = Arc::new(HydraEgress::new());
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
-    let initial_packets = drain_initial_packets(&state);
-    send_network_packets(&sockets, initial_packets).await;
+    drain_initial_packets(&state, &egress);
 
     let mut tasks = JoinSet::new();
+    tasks.spawn(hydra_sender(sockets.clone(), Arc::clone(&egress)));
     tasks.spawn(tun_to_network(
         Arc::clone(&tun),
         Arc::clone(&state),
-        sockets.clone(),
+        Arc::clone(&egress),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     tasks.spawn(network_to_tun(
         Arc::clone(&sockets.v4),
-        sockets.clone(),
+        Arc::clone(&sockets.titanium),
         Arc::clone(&tun),
         Arc::clone(&state),
+        Arc::clone(&egress),
         Arc::clone(&tun_write_lock),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
@@ -544,9 +674,10 @@ async fn run_engine(
     if let Some(udp6) = sockets.v6.as_ref() {
         tasks.spawn(network_to_tun(
             Arc::clone(udp6),
-            sockets.clone(),
+            Arc::clone(&sockets.titanium),
             Arc::clone(&tun),
             Arc::clone(&state),
+            Arc::clone(&egress),
             Arc::clone(&tun_write_lock),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
             BytesMut::with_capacity(MAX_PACKET_SIZE),
@@ -554,7 +685,8 @@ async fn run_engine(
     }
     tasks.spawn(tunnel_timers(
         Arc::clone(&state),
-        sockets.clone(),
+        sockets,
+        Arc::clone(&egress),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
 
@@ -577,6 +709,10 @@ async fn run_engine(
         }
     }
 
+    // GOAWAY analog: new flow streams stop opening from this moment. The
+    // tasks below are aborted right after, so this is bookkeeping for a
+    // future graceful drain as much as an observable state.
+    egress.begin_drain();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
@@ -584,7 +720,7 @@ async fn run_engine(
 async fn tun_to_network(
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
-    sockets: SocketSet,
+    egress: Arc<HydraEgress>,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
@@ -597,31 +733,20 @@ async fn tun_to_network(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        let mut packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-
-        // Pick up the rest of the burst the TUN already has queued. Those
-        // datagrams arrive within the same pacing quantum, so they should
-        // leave in one `sendmmsg` rather than one syscall each; nothing here
-        // waits, so a single packet still leaves immediately.
-        while packets.len() < MAX_SEND_BATCH {
-            let Some(read) = try_read_tun_packet(&tun, &mut input[..])? else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            packets.extend(encapsulate_packet(&state, &input[..read], &mut output[..]));
-        }
-
-        send_network_packets(&sockets, packets).await;
+        // Non-blocking handoff into per-flow stream queues. Pacing, WPACK
+        // decode and socket writes run in hydra_sender, so one flow's backlog
+        // never stops TUN reads of other flows (RFC 9114 stream independence,
+        // adapted to UDP egress).
+        encapsulate_packet(&state, &egress, &input[..read], &mut output[..]);
     }
 }
 
 async fn network_to_tun(
     socket: Arc<UdpSocket>,
-    sockets: SocketSet,
+    titanium: Arc<TitaniumPacer>,
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
+    egress: Arc<HydraEgress>,
     tun_write_lock: Arc<AsyncMutex<()>>,
     mut input: BytesMut,
     mut output: BytesMut,
@@ -631,19 +756,21 @@ async fn network_to_tun(
 
     loop {
         let (read, source) = socket.recv_from(&mut input[..]).await?;
-        let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
+        let tunnel_packets =
+            decapsulate_packet(&state, &egress, source, &input[..read], &mut output[..]);
 
-        if !actions.tunnel.is_empty() {
+        if !tunnel_packets.is_empty() {
             // An authenticated peer datagram arrived. Titanium pairs it with
             // the last datagram it handed to the socket for that endpoint to
             // sample the round trip, so RTT feedback no longer waits for the
             // next handshake (which may be minutes away).
-            sockets.titanium.on_inbound(source, Instant::now());
+            titanium.on_inbound(source, Instant::now());
         }
 
-        send_network_packets(&sockets, actions.network).await;
-
-        for packet in actions.tunnel {
+        // Decrypted IP packets go straight to TUN in arrival order; inbound
+        // user-space buffering would only add latency. Outbound replies were
+        // queued into HYDRA synchronously inside decapsulate_packet.
+        for packet in tunnel_packets {
             write_tun_packet(&tun, &tun_write_lock, &packet).await?;
         }
     }
@@ -652,6 +779,7 @@ async fn network_to_tun(
 async fn tunnel_timers(
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
+    egress: Arc<HydraEgress>,
     mut output: BytesMut,
 ) -> io::Result<()> {
     output.resize(MAX_PACKET_SIZE, 0);
@@ -662,8 +790,7 @@ async fn tunnel_timers(
         interval.tick().await;
         let now = Instant::now();
         sockets.titanium.tick(now);
-        let packets = update_timers(&state, &sockets, &mut output[..]);
-        send_network_packets(&sockets, packets).await;
+        update_timers(&state, &sockets, &egress, &mut output[..]);
 
         // Titanium's feedback is the lock-free feed update_timers just
         // published: reading it costs a handful of atomic loads in this same
@@ -694,33 +821,6 @@ async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Resul
             Ok(Err(error)) => return Err(error),
             Err(_) => continue,
         }
-    }
-}
-
-/// Non-blocking variant of [`read_tun_packet`], used only to collect the rest
-/// of a burst that has already arrived. `Ok(None)` means the TUN has nothing
-/// more queued right now.
-fn try_read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<Option<usize>> {
-    let read = tun.try_io(Interest::READABLE, |inner| {
-        // SAFETY: `inner` owns the TUN descriptor for the duration of the call
-        // and `output` is a live buffer of the advertised length.
-        let result = unsafe {
-            libc::read(
-                inner.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-            )
-        };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(result as usize)
-        }
-    });
-    match read {
-        Ok(read) => Ok(Some(read)),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
@@ -760,44 +860,87 @@ async fn write_tun_packet(
     }
 }
 
-fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
+/// Encrypts one inner packet and routes the resulting datagram into HYDRA.
+///
+/// The inner 5-tuple must be read from the *plaintext* packet before
+/// encryption hides it - that is the whole key [`crate::hydra`] schedules by.
+/// Control traffic (handshakes, cookies) and awgtun's pre-handshake queue
+/// drain go to the reserved control stream, with I-packets/junk pushed in the
+/// same batch as their initiation so the wire burst stays intact; everything
+/// else lands on its inner flow's stream, WPACK-compressed at admission.
+fn encapsulate_packet(
+    state: &Arc<Mutex<EngineState>>,
+    egress: &HydraEgress,
+    packet: &[u8],
+    output: &mut [u8],
+) {
     let Some(destination) = Tunn::dst_address(packet) else {
-        return Vec::new();
+        return;
     };
+
+    // Inner 5-tuple must be read before encryption hides it from the mux.
+    let flow_info = inspect_ip_packet(packet);
 
     let mut state = state.lock();
     let Some(peer_index) = select_route(&state.routes, destination) else {
-        return Vec::new();
+        return;
     };
     let peer = &mut state.peers[peer_index];
-    let endpoint = peer.endpoint;
     match peer.tunnel.encapsulate(packet, output) {
-        TunnResult::WriteToNetwork(packet) => {
-            let packet = Bytes::copy_from_slice(packet);
+        TunnResult::WriteToNetwork(wire) => {
+            let wire = wire.to_vec();
             let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            network_packets(endpoint, queued)
+            let Some(endpoint) = peer.endpoint else {
+                return;
+            };
+
+            if !queued.is_empty() {
+                // format_handshake_initiation queued I-packets and junk for
+                // this initiation. Push them plus the init together on the
+                // reserved control stream so they travel as one ordered burst
+                // ahead of all data streams (awgtun send atomicity contract).
+                queued.push(wire);
+                egress.push_control_batch(endpoint, queued);
+            } else if is_control_packet(&peer.amnezia, &wire) {
+                // Handshake initiation with Jc = 0 and no I1-I5 chains, or a
+                // timer-triggered response/cookie.
+                egress.push_control_batch(endpoint, vec![wire]);
+            } else {
+                // Established-session transport datagram of an inner flow.
+                let (spec, closing) = match &flow_info {
+                    Some(info) => (FlowSpec::inner(peer_index, info.key), info.closing),
+                    None => (fallback_flow_spec(peer_index), false),
+                };
+                egress.push_flow_datagram(spec, endpoint, &wire, closing);
+            }
         }
-        _ => Vec::new(),
+        // TunnResult::Done here means awgtun buffered an inner packet in its
+        // pre-session packet queue while a handshake is in progress; awgtun
+        // drains it during the handshake completion, as before.
+        _ => {}
     }
 }
 
+/// Decapsulates one incoming datagram. Returns the decrypted packets to write
+/// to TUN, in arrival order; any outbound datagrams awgtun produced are queued
+/// into HYDRA here (control stream for protocol traffic, data streams for the
+/// pre-session queue drain).
 fn decapsulate_packet(
     state: &Arc<Mutex<EngineState>>,
+    egress: &HydraEgress,
     source: SocketAddr,
     packet: &[u8],
     output: &mut [u8],
-) -> PacketActions {
+) -> Vec<Vec<u8>> {
     let mut state = state.lock();
-    let mut actions = PacketActions::default();
     if packet.is_empty() {
         // awgtun treats an empty slice as a request to drain its outgoing queue,
         // not as an incoming UDP datagram. Ignore empty network datagrams here.
-        return actions;
+        return Vec::new();
     }
 
     let Some((is_transport_packet, message)) = normalize_incoming_packet(packet, &state.amnezia) else {
-        return actions;
+        return Vec::new();
     };
 
     // Match the upstream device's ordering: authenticate MAC1 and enforce the
@@ -819,10 +962,10 @@ fn decapsulate_packet(
             // that the sender is an authenticated peer and must never roam.
             let padding = usize::from(state.amnezia.paddings.s3);
             let Some(end) = padding.checked_add(cookie_reply.len()) else {
-                return actions;
+                return Vec::new();
             };
             if end > output.len() {
-                return actions;
+                return Vec::new();
             }
             if padding > 0 {
                 FastRandom.fill_bytes(&mut output[..padding]);
@@ -832,13 +975,10 @@ fn decapsulate_packet(
                 let (prefix, encoded) = output[..end].split_at_mut(padding);
                 header_protection.apply(prefix, encoded);
             }
-            actions.network = network_packets(
-                Some(source),
-                vec![Bytes::copy_from_slice(&output[..end])],
-            );
-            return actions;
+            egress.push_control_batch(source, vec![output[..end].to_vec()]);
+            return Vec::new();
         }
-        Err(_) => return actions,
+        Err(_) => return Vec::new(),
     };
 
     let Some(peer_index) = select_peer_index(
@@ -848,11 +988,12 @@ fn decapsulate_packet(
         &state.peer_index_by_tunnel_index,
         parsed,
     ) else {
-        return actions;
+        return Vec::new();
     };
 
     let peer = &mut state.peers[peer_index];
-    let mut network_from_result = Vec::new();
+    let mut control_out = Vec::new();
+    let mut drain_data = Vec::new();
     let mut tunnel_packets = Vec::new();
     let mut result = peer.tunnel.decapsulate(Some(source.ip()), packet, output);
     let mut first_result = true;
@@ -875,9 +1016,18 @@ fn decapsulate_packet(
             TunnResult::WriteToNetwork(bytes) => {
                 accepted = true;
                 authenticated |= network_packet_authenticates_peer(bytes, &peer.amnezia);
-                let response = Bytes::copy_from_slice(bytes);
-                network_from_result.extend(drain_peer_queue(&mut peer.tunnel));
-                network_from_result.push(response);
+                let response = bytes.to_vec();
+                // Keep awgtun's order: datagrams queued before this response
+                // leave first, on the control stream; the response itself
+                // follows on control when it is protocol traffic (a handshake
+                // response) and on a data stream when it is an encrypted
+                // pre-session transport datagram.
+                control_out.extend(drain_peer_queue(&mut peer.tunnel));
+                if is_control_packet(&peer.amnezia, &response) {
+                    control_out.push(response);
+                } else {
+                    drain_data.push(response);
+                }
                 result = peer.tunnel.decapsulate(None, &[], output);
                 first_result = false;
             }
@@ -885,7 +1035,7 @@ fn decapsulate_packet(
                 accepted = true;
                 authenticated = true;
                 if source_is_allowed(&peer.allowed_ips, IpAddr::V4(source_ip)) {
-                    tunnel_packets.push(Bytes::copy_from_slice(bytes));
+                    tunnel_packets.push(bytes.to_vec());
                 }
                 break;
             }
@@ -893,7 +1043,7 @@ fn decapsulate_packet(
                 accepted = true;
                 authenticated = true;
                 if source_is_allowed(&peer.allowed_ips, IpAddr::V6(source_ip)) {
-                    tunnel_packets.push(Bytes::copy_from_slice(bytes));
+                    tunnel_packets.push(bytes.to_vec());
                 }
                 break;
             }
@@ -901,16 +1051,25 @@ fn decapsulate_packet(
     }
 
     if !accepted {
-        return actions;
+        return Vec::new();
     }
 
     if authenticated && peer.endpoint != Some(source) {
         peer.tunnel.reset_udp_window();
         peer.endpoint = Some(source);
     }
-    actions.network = network_packets(Some(source), network_from_result);
-    actions.tunnel = tunnel_packets;
-    actions
+
+    if !control_out.is_empty() {
+        egress.push_control_batch(source, control_out);
+    }
+    if !drain_data.is_empty() {
+        // Non-control transport datagrams produced while draining awgtun's
+        // pre-session queue (typically right after a handshake response):
+        // scheduled on a per-peer data stream so the receive path never
+        // blocks pacing a backlog before it reads UDP again.
+        egress.push_flow_batch(fallback_flow_spec(peer_index), source, drain_data);
+    }
+    tunnel_packets
 }
 
 fn normalize_incoming_packet(
@@ -981,11 +1140,11 @@ fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> 
 fn update_timers(
     state: &Arc<Mutex<EngineState>>,
     sockets: &SocketSet,
+    egress: &HydraEgress,
     output: &mut [u8],
-) -> Vec<NetworkPacket> {
+) {
     let mut state = state.lock();
     state.rate_limiter.reset_count();
-    let mut packets = Vec::new();
     let mut pacing_samples = Vec::with_capacity(state.peers.len());
 
     for peer in &mut state.peers {
@@ -1006,42 +1165,37 @@ fn update_timers(
             });
         }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
-            let packet = Bytes::copy_from_slice(packet);
+            let packet = packet.to_vec();
             let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            packets.extend(network_packets(endpoint, queued));
+            if let Some(endpoint) = endpoint {
+                // update_timers emits only handshake initiations (plus their
+                // queued I-packets/junk) or keepalives: protocol maintenance
+                // belongs on the reserved control stream, unpaced, in order.
+                queued.push(packet);
+                egress.push_control_batch(endpoint, queued);
+            }
         }
     }
 
     sockets.pacing_feed.publish(&pacing_samples);
-    packets
 }
 
-fn drain_initial_packets(state: &Arc<Mutex<EngineState>>) -> Vec<NetworkPacket> {
+fn drain_initial_packets(state: &Arc<Mutex<EngineState>>, egress: &HydraEgress) {
     let mut state = state.lock();
-    let mut packets = Vec::new();
     for peer in &mut state.peers {
-        packets.extend(network_packets(peer.endpoint, drain_peer_queue(&mut peer.tunnel)));
+        let queued = drain_peer_queue(&mut peer.tunnel);
+        if let Some(endpoint) = peer.endpoint {
+            egress.push_control_batch(endpoint, queued);
+        }
     }
-    packets
 }
 
-fn drain_peer_queue(tunnel: &mut Tunn) -> Vec<Bytes> {
+fn drain_peer_queue(tunnel: &mut Tunn) -> Vec<Vec<u8>> {
     let mut packets = Vec::new();
     while let Some(packet) = tunnel.poll_outgoing_packet() {
-        packets.push(Bytes::from(packet));
+        packets.push(packet);
     }
     packets
-}
-
-fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<NetworkPacket> {
-    let Some(endpoint) = endpoint else {
-        return Vec::new();
-    };
-    packets
-        .into_iter()
-        .map(|bytes| NetworkPacket { bytes, endpoint })
-        .collect()
 }
 
 /// Handshake and cookie control traffic must not sit behind a backlog of paced
@@ -1058,194 +1212,68 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
         })
 }
 
-/// Number of datagrams one `sendmmsg` call may carry. Linux allows up to
-/// `UIO_MAXIOV` (1024) messages; 64 keeps the header/address arrays small,
-/// amortizes the syscall over a whole pacing quantum at any sane MTU, and
-/// matches the batch sizes other userspace WireGuard data paths use.
-const MAX_SEND_BATCH: usize = 64;
-
-/// Send every datagram the engine produced in this wake-up, coalescing each
-/// run of data packets that is ready *now* into one `sendmmsg`.
+/// HYDRA's single consumer: it pulls datagrams out of the multiplexer in
+/// scheduler order and transmits them over the unchanged protected UDP
+/// sockets. One sender task is what makes per-flow FIFO and the priority
+/// schedule observable on the wire - whatever popped first, left first.
 ///
-/// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
-/// answers how long the caller may wait, and everything that is ready inside
-/// that same quantum leaves the machine in one syscall, including the rest of
-/// a TUN burst (which `tun_to_network` drains before calling here). Batching
-/// is independent of Titanium's state, so a run where nothing is ever delayed
-/// coalesces a whole timer tick's worth of datagrams just as well, and it
-/// never changes what reaches the wire: a refused, partial or unsupported
-/// `sendmmsg` falls back to the ordinary per-datagram path below, which also
-/// supplies the waiting when the socket buffer is full.
-async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    let mut batch: Vec<NetworkPacket> = Vec::with_capacity(MAX_SEND_BATCH);
-
-    for packet in packets {
-        if is_control_packet(&sockets.amnezia, &packet.bytes) {
-            flush_batch(sockets, &mut batch).await;
-            if let Some(socket) = sockets.for_address(packet.endpoint) {
-                send_single(&socket, &packet, &sockets.titanium).await;
-            }
-            continue;
-        }
-
-        let delay = sockets
-            .titanium
-            .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
-        if !delay.is_zero() {
-            // The schedule is now in the future: everything accumulated so far
-            // belongs to the quantum that just ended, so it leaves before the
-            // wait - otherwise the pacer would serialize itself again.
-            flush_batch(sockets, &mut batch).await;
-            tokio::time::sleep(delay).await;
-        }
-
-        // One `sendmmsg` call addresses one family at a time.
-        if batch.len() == MAX_SEND_BATCH
-            || batch
-                .last()
-                .is_some_and(|queued| queued.endpoint.is_ipv4() != packet.endpoint.is_ipv4())
-        {
-            flush_batch(sockets, &mut batch).await;
-        }
-        batch.push(packet);
-    }
-
-    flush_batch(sockets, &mut batch).await;
-}
-
-/// Deliver one accumulated batch, grouped by address family.
+/// Data datagrams reserve a Titanium sending slot here (the pacer answers how
+/// long to wait; each datagram leaves through its own `send_to`, which also
+/// supplies the waiting when the socket buffer is full). Control-stream
+/// datagrams bypass the pacer entirely, so handshakes, cookie replies and
+/// AmneziaWG pre-handshake bursts never sit behind bulk pacing debt.
 ///
-/// The grouping is a stable sort in place, so it allocates nothing and the
-/// per-family datagram order is preserved. A batch is one engine wake-up's
-/// worth of datagrams, so ordering the two families against each other carries
-/// no meaning (they are different sockets and, normally, different peers).
-async fn flush_batch(sockets: &SocketSet, batch: &mut Vec<NetworkPacket>) {
-    if batch.is_empty() {
-        return;
-    }
-    let mut queued = std::mem::take(batch);
-    queued.sort_by_key(|packet| packet.endpoint.is_ipv6());
-    let split = queued.partition_point(|packet| packet.endpoint.is_ipv4());
+/// Every datagram that reaches this function is a decoded WPACK frame - i.e.
+/// exactly the bytes the producer queued. Nothing HYDRA or WPACK does may
+/// alter what goes on the wire.
+async fn hydra_sender(sockets: SocketSet, egress: Arc<HydraEgress>) -> io::Result<()> {
+    let mut last_maintenance = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now.saturating_duration_since(last_maintenance) >= HYDRA_MAINTENANCE_INTERVAL {
+            egress.tick(now);
+            last_maintenance = now;
+        }
 
-    for group in [&queued[..split], &queued[split..]] {
-        let Some(first) = group.first() else {
-            continue;
-        };
-        let Some(socket) = sockets.for_address(first.endpoint) else {
-            continue;
-        };
-
-        let mut batched = 0usize;
-        if group.len() > 1 {
-            match send_batch(&socket, group) {
-                Ok(sent) => batched = sent.min(group.len()),
-                Err(error) => {
-                    // `Unsupported` means this platform has no batching and
-                    // `WouldBlock` means the fallback below is about to wait;
-                    // neither is worth a log line.
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock
-                    ) {
-                        eprintln!("[awg-rust] batched UDP send failed: {error}");
-                    }
+        let Some(packet) = egress.pop_next(now) else {
+            // Queue empty: sleep until a producer notifies us, and use the
+            // same wait to keep retiring idle streams while traffic is quiet.
+            tokio::select! {
+                _ = egress.notify.notified() => {}
+                _ = time::sleep(HYDRA_MAINTENANCE_INTERVAL) => {
+                    egress.tick(Instant::now());
                 }
             }
+            continue;
+        };
+
+        if !packet.is_control() {
+            let delay = sockets
+                .titanium
+                .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
+            if !delay.is_zero() {
+                time::sleep(delay).await;
+            }
         }
 
-        let now = Instant::now();
-        for packet in &group[..batched] {
-            sockets.titanium.on_send(packet.endpoint, now);
-        }
-        for packet in &group[batched..] {
-            send_single(&socket, packet, &sockets.titanium).await;
-        }
-    }
-}
+        let Some(socket) = sockets.for_address(packet.endpoint) else {
+            continue;
+        };
 
-/// Send one datagram through the ordinary per-datagram path, waiting for the
-/// socket when necessary.
-async fn send_single(socket: &UdpSocket, packet: &NetworkPacket, titanium: &TitaniumPacer) {
-    match socket.send_to(&packet.bytes, packet.endpoint).await {
-        Ok(written) if written == packet.bytes.len() => {
-            titanium.on_send(packet.endpoint, Instant::now());
-        }
-        Ok(_) => {
-            eprintln!("[awg-rust] UDP socket accepted a partial datagram");
-            titanium.on_send_error(packet.endpoint);
-        }
-        Err(error) => {
-            eprintln!("[awg-rust] UDP send failed: {error}");
-            titanium.on_send_error(packet.endpoint);
+        match socket.send_to(&packet.bytes, packet.endpoint).await {
+            Ok(written) if written == packet.bytes.len() => {
+                sockets.titanium.on_send(packet.endpoint, Instant::now());
+            }
+            Ok(_) => {
+                eprintln!("[awg-rust] UDP socket accepted a partial datagram");
+                sockets.titanium.on_send_error(packet.endpoint);
+            }
+            Err(error) => {
+                eprintln!("[awg-rust] UDP send failed: {error}");
+                sockets.titanium.on_send_error(packet.endpoint);
+            }
         }
     }
-}
-
-/// Hand a whole batch to one `sendmmsg` syscall and report how many leading
-/// datagrams the kernel accepted.
-///
-/// Platforms without `sendmmsg` report `Unsupported`, so the caller's
-/// per-datagram fallback is the only path there.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, packets: &[NetworkPacket]) -> io::Result<usize> {
-    let count = packets.len().min(MAX_SEND_BATCH);
-    if count == 0 {
-        return Ok(0);
-    }
-
-    // `SockAddr` owns the kernel-format address, so no sockaddr is built by
-    // hand here. The vectors are fully built before any pointer into them is
-    // stored, and neither is reallocated afterwards.
-    let addresses: Vec<SockAddr> = packets
-        .iter()
-        .take(count)
-        .map(|packet| SockAddr::from(packet.endpoint))
-        .collect();
-    let mut vectors: Vec<libc::iovec> = Vec::with_capacity(count);
-    for packet in packets.iter().take(count) {
-        let bytes: &[u8] = &packet.bytes;
-        vectors.push(libc::iovec {
-            iov_base: bytes.as_ptr() as *mut libc::c_void,
-            iov_len: bytes.len(),
-        });
-    }
-    // SAFETY: `mmsghdr` is a plain C struct; an all-zero value whose pointers
-    // and lengths are filled in below is a valid initial state.
-    let mut messages: Vec<libc::mmsghdr> = std::iter::repeat_with(|| unsafe { std::mem::zeroed() })
-        .take(count)
-        .collect();
-    for (index, message) in messages.iter_mut().enumerate() {
-        message.msg_hdr.msg_name = addresses[index].as_ptr() as *mut libc::c_void;
-        message.msg_hdr.msg_namelen = addresses[index].len();
-        message.msg_hdr.msg_iov = &mut vectors[index] as *mut libc::iovec;
-        message.msg_hdr.msg_iovlen = 1;
-    }
-
-    // The raw syscall is used rather than a libc wrapper: `libc::sendmmsg` is
-    // not declared for every Android/target combination this crate builds for,
-    // while `SYS_sendmmsg` has existed on every kernel the engine runs on.
-    //
-    // SAFETY: the descriptor is owned by `socket` for the duration of the
-    // call, `messages` holds `count` initialised entries, and every message
-    // points at a live address and a live buffer owned by `packets`.
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_sendmmsg,
-            socket.as_raw_fd(),
-            messages.as_mut_ptr(),
-            count as libc::c_uint,
-            0 as libc::c_int,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sent as usize)
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn send_batch(_socket: &UdpSocket, _packets: &[NetworkPacket]) -> io::Result<usize> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
@@ -1305,86 +1333,165 @@ fn find(handle: i32) -> Option<Arc<EngineRecord>> {
 mod tests {
     use super::*;
 
-    /// The batched send path must deliver every datagram, in order, to the
-    /// address each message names - including several distinct peers in one
-    /// call.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
-    #[test]
-    fn send_batch_delivers_every_datagram_to_its_own_endpoint() {
-        let runtime = RuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let first_endpoint = first.local_addr().unwrap();
-            let second_endpoint = second.local_addr().unwrap();
-
-            let packets: Vec<NetworkPacket> = vec![
-                NetworkPacket {
-                    bytes: Bytes::from_static(b"one"),
-                    endpoint: first_endpoint,
-                },
-                NetworkPacket {
-                    bytes: Bytes::from_static(b"two"),
-                    endpoint: second_endpoint,
-                },
-                NetworkPacket {
-                    bytes: Bytes::from_static(b"three"),
-                    endpoint: first_endpoint,
-                },
-                NetworkPacket {
-                    bytes: Bytes::from_static(b"four"),
-                    endpoint: second_endpoint,
-                },
-            ];
-
-            // A whole batch leaves through one sendmmsg call.
-            assert_eq!(send_batch(&sender, &packets).unwrap(), packets.len());
-
-            let mut buffer = [0u8; 64];
-            for expected in [b"one".as_slice(), b"three".as_slice()] {
-                let (read, source) = first.recv_from(&mut buffer).await.unwrap();
-                assert_eq!(source, sender.local_addr().unwrap());
-                assert_eq!(&buffer[..read], expected);
-            }
-            for expected in [b"two".as_slice(), b"four".as_slice()] {
-                let (read, source) = second.recv_from(&mut buffer).await.unwrap();
-                assert_eq!(source, sender.local_addr().unwrap());
-                assert_eq!(&buffer[..read], expected);
-            }
-        });
+    fn ep(port: u16) -> SocketAddr {
+        SocketAddr::from(([203, 0, 113, 1], port))
     }
 
-    /// Whatever the batch path does, the per-datagram fallback has to remain
-    /// available: the adapter is expected to use it for every single-datagram
-    /// batch, and for anything a `sendmmsg` call leaves unsent.
+    /// The HYDRA data path stores what producers hand it WPACK-compressed and
+    /// hands the exact original bytes back at pop time - the property that
+    /// keeps the wire byte-identical to what awgtun encrypted.
     #[test]
-    fn the_per_datagram_fallback_still_delivers() {
-        let runtime = RuntimeBuilder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = receiver.local_addr().unwrap();
-            let packet = NetworkPacket {
-                bytes: Bytes::from_static(b"solo"),
-                endpoint,
-            };
-            let titanium = TitaniumPacer::new();
+    fn hydra_egress_round_trips_data_through_wpack_and_compresses() {
+        let egress = HydraEgress::new();
+        let now = Instant::now();
 
-            // The adapter sends a one-datagram batch through the ordinary
-            // path, which is where the pacing wait lives.
-            send_single(&sender, &packet, &titanium).await;
+        // A plausible transport datagram: type word, session index, counter,
+        // ciphertext-ish payload.
+        let mut datagram = vec![0u8; 480];
+        datagram[..4].copy_from_slice(&[0x04, 0x00, 0x00, 0x00]);
+        datagram[4..8].copy_from_slice(&0x0012_3456u32.to_le_bytes());
+        datagram[8..16].copy_from_slice(&7u64.to_le_bytes());
+        datagram[16..].fill(0x5c);
 
-            let mut buffer = [0u8; 16];
-            let (read, _) = receiver.recv_from(&mut buffer).await.unwrap();
-            assert_eq!(&buffer[..read], b"solo");
-        });
+        let spec = FlowSpec::fallback(
+            0,
+            Priority {
+                urgency: 3,
+                incremental: true,
+            },
+        );
+        egress.push_flow_datagram(spec, ep(51820), &datagram, false);
+
+        // The stored form must be strictly smaller than the raw datagram:
+        // this is the whole point of WPACK on the queue path.
+        assert!(
+            egress.data_pending_bytes() < datagram.len(),
+            "stored {} bytes vs raw {} bytes",
+            egress.data_pending_bytes(),
+            datagram.len()
+        );
+
+        let packet = egress.pop_next(now).expect("one queued datagram");
+        assert!(!packet.is_control());
+        assert_eq!(packet.endpoint.port(), 51820);
+        assert_eq!(packet.bytes, datagram);
+        assert!(egress.pop_next(now).is_none());
+    }
+
+    /// Control traffic keeps its stream, its endpoint, and its order, and is
+    /// never WPACK-compressed (what is pushed is what is popped).
+    #[test]
+    fn hydra_control_batch_round_trips_verbatim_and_in_order() {
+        let egress = HydraEgress::new();
+        let now = Instant::now();
+
+        let endpoint = ep(51820);
+        let batch: Vec<Vec<u8>> = (0..3u8)
+            .map(|index| vec![index; HANDSHAKE_INIT_SIZE])
+            .collect();
+        egress.push_control_batch(endpoint, batch);
+        egress.push_flow_datagram(
+            FlowSpec::fallback(0, Priority::DEFAULT),
+            ep(51821),
+            &[0x04, 0x00, 0x00, 0x00, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9],
+            false,
+        );
+
+        // The whole control batch pops before the data datagram.
+        for index in 0..3u8 {
+            let packet = egress.pop_next(now).expect("control datagram");
+            assert!(packet.is_control());
+            assert_eq!(packet.endpoint, endpoint);
+            assert_eq!(packet.bytes, vec![index; HANDSHAKE_INIT_SIZE]);
+        }
+        let packet = egress.pop_next(now).expect("data datagram");
+        assert!(!packet.is_control());
+        assert!(egress.pop_next(now).is_none());
+    }
+
+    /// With real awgtun AmneziaWG state: a handshake initiation with junk
+    /// packets and I-packets must reach HYDRA's control stream as one ordered
+    /// burst ahead of every data datagram, preserving awgtun's
+    /// drain-before-init contract.
+    #[test]
+    fn handshake_junk_precedes_init_in_hydra_control_stream() {
+        use awgtun::amnezia::JunkConfig;
+
+        let local_private = StaticSecret::random();
+        let local_public = PublicKey::from(&local_private);
+        let peer_private = StaticSecret::random();
+        let peer_public = PublicKey::from(&peer_private);
+        let rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
+
+        let mut config = Amnezia3Config::default();
+        config.junk = JunkConfig::new(3, 64, 128).unwrap();
+        let endpoint = ep(51820);
+        let tunnel = Tunn::new_with_amnezia3(
+            local_private.clone(),
+            peer_public.clone(),
+            None,
+            None,
+            42,
+            Some(Arc::clone(&rate_limiter)),
+            config.clone(),
+        )
+        .unwrap();
+        let peer = PeerRuntime {
+            public_key: *peer_public.as_bytes(),
+            endpoint: Some(endpoint),
+            allowed_ips: vec![IpPrefix::parse("0.0.0.0/0").unwrap()],
+            amnezia: config.clone(),
+            tunnel,
+        };
+        let state = Arc::new(Mutex::new(EngineState {
+            peers: vec![peer],
+            routes: vec![Route {
+                peer_index: 0,
+                prefix: IpPrefix::parse("0.0.0.0/0").unwrap(),
+            }],
+            peer_index_by_key: HashMap::from([(*peer_public.as_bytes(), 0)]),
+            peer_index_by_tunnel_index: HashMap::from([(42, 0)]),
+            local_private_key: local_private,
+            local_public_key: local_public,
+            amnezia: config.clone(),
+            rate_limiter,
+        }));
+
+        // Inner IPv4 TCP SYN from 10.0.0.2:40000 to 198.51.100.10:443.
+        let mut inner = vec![0u8; 40];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&40u16.to_be_bytes());
+        inner[8] = 64;
+        inner[9] = 6;
+        inner[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        inner[16..20].copy_from_slice(&[198, 51, 100, 10]);
+        inner[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        inner[22..24].copy_from_slice(&443u16.to_be_bytes());
+        inner[32] = 5 << 4;
+        inner[33] = 0x02;
+
+        let egress = HydraEgress::new();
+        let mut output = vec![0u8; MAX_PACKET_SIZE];
+        encapsulate_packet(&state, &egress, &inner, &mut output);
+
+        let now = Instant::now();
+        for index in 0..3 {
+            let packet = egress.pop_next(now).expect("three junk packets on control");
+            assert!(packet.is_control(), "junk {index} must use the control stream");
+            assert_eq!(packet.endpoint, endpoint);
+            assert!(
+                (64..128).contains(&packet.bytes.len()),
+                "junk size within [jmin, jmax)"
+            );
+        }
+        let init = egress.pop_next(now).expect("handshake init after junk");
+        assert!(init.is_control());
+        assert_eq!(init.endpoint, endpoint);
+        assert!(
+            is_control_packet(&config, &init.bytes),
+            "fourth control datagram must be the handshake initiation"
+        );
+        assert!(egress.pop_next(now).is_none());
     }
 
     #[test]
@@ -1591,10 +1698,92 @@ mod tests {
 
         let attacker_source = "198.51.100.77:40000".parse().unwrap();
         let mut output = vec![0; 512];
-        let actions = decapsulate_packet(&state, attacker_source, &cookie, &mut output);
+        let egress = HydraEgress::new();
+        let tunnel_packets = decapsulate_packet(
+            &state,
+            &egress,
+            attacker_source,
+            &cookie,
+            &mut output,
+        );
         assert_eq!(state.lock().peers[0].endpoint, Some(old_endpoint));
-        assert!(actions.network.is_empty());
-        assert!(actions.tunnel.is_empty());
+        assert!(tunnel_packets.is_empty());
+        assert!(egress.pop_next(Instant::now()).is_none());
+    }
+
+    /// An incoming handshake initiation must produce its response on HYDRA's
+    /// control stream - addressed to the source the initiation came from -
+    /// even though the engine has no configured endpoint for that peer yet.
+    /// That is the property that lets a session come up entirely through the
+    /// multiplexer.
+    #[test]
+    fn handshake_init_response_is_queued_on_the_control_stream() {
+        let local_private = StaticSecret::random();
+        let local_public = PublicKey::from(&local_private);
+        let peer_private = StaticSecret::random();
+        let peer_public = PublicKey::from(&peer_private);
+        let config = Amnezia3Config::default();
+
+        // The remote peer formats an initiation.
+        let mut remote = Tunn::new_with_amnezia3(
+            peer_private,
+            local_public,
+            None,
+            None,
+            9,
+            None,
+            config.clone(),
+        )
+        .unwrap();
+        let mut remote_output = vec![0u8; 512];
+        let initiation = match remote.format_handshake_initiation(&mut remote_output, false) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("expected a handshake initiation, got {:?}", other),
+        };
+
+        // Engine state with the responder's key but no endpoint configured:
+        // exactly what a server-side (or roaming) peer looks like before the
+        // first initiation arrives.
+        let responder_state = Arc::new(Mutex::new(EngineState {
+            peers: vec![PeerRuntime {
+                public_key: *peer_public.as_bytes(),
+                endpoint: None,
+                allowed_ips: Vec::new(),
+                amnezia: config.clone(),
+                tunnel: Tunn::new_with_amnezia3(
+                    local_private.clone(),
+                    peer_public,
+                    None,
+                    None,
+                    1,
+                    Some(Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT))),
+                    config.clone(),
+                )
+                .unwrap(),
+            }],
+            routes: Vec::new(),
+            peer_index_by_key: HashMap::from([(*peer_public.as_bytes(), 0)]),
+            peer_index_by_tunnel_index: HashMap::new(),
+            local_private_key: local_private,
+            local_public_key: local_public,
+            amnezia: config.clone(),
+            rate_limiter: Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT)),
+        }));
+
+        let source = ep(51820);
+        let egress = HydraEgress::new();
+        let mut output = vec![0u8; MAX_PACKET_SIZE];
+        let tunnel_packets =
+            decapsulate_packet(&responder_state, &egress, source, &initiation, &mut output);
+        assert!(tunnel_packets.is_empty(), "an initiation decrypts nothing");
+
+        // The response is protocol traffic: control stream, addressed to the
+        // initiation's source.
+        let response = egress.pop_next(Instant::now()).expect("response queued");
+        assert!(response.is_control());
+        assert_eq!(response.endpoint, source);
+        assert!(is_control_packet(&config, &response.bytes));
+        assert!(egress.pop_next(Instant::now()).is_none());
     }
 
     #[test]
