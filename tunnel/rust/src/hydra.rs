@@ -159,6 +159,7 @@ impl StreamClass {
 /// The two stream-ID shapes this client-side endpoint allocates, plus the
 /// server shapes for completeness (RFC 9000 §2.1, low two bits).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // server shapes complete the RFC 9000 table; tests exercise `of`
 pub(crate) enum StreamIdKind {
     ClientInitiatedBidirectional,
     ServerInitiatedBidirectional,
@@ -167,6 +168,7 @@ pub(crate) enum StreamIdKind {
 }
 
 impl StreamIdKind {
+    #[allow(dead_code)] // diagnostics/tests; allocation only needs `suffix`
     pub(crate) fn of(stream_id: u64) -> Self {
         match stream_id & 0b11 {
             0b00 => Self::ClientInitiatedBidirectional,
@@ -878,11 +880,13 @@ fn best_stream_key(inner: &Inner, now: Instant) -> Option<(StreamKey, bool)> {
         let Some(head) = stream.queue.front() else {
             continue;
         };
-        let due = match head.not_before {
-            None => false,
-            Some(deadline) if deadline <= now => true,
+        // Eligible: unbooked, or booked and due. Booked-but-future heads
+        // make their stream ineligible this round.
+        match head.not_before {
+            None => {}
+            Some(deadline) if deadline <= now => {}
             Some(_) => continue,
-        };
+        }
         let candidate = (
             *key,
             stream.priority.urgency,
@@ -949,7 +953,7 @@ fn priority_weight(priority: Priority) -> u64 {
 fn virtual_increment(len: usize, priority: Priority) -> u64 {
     let weight = priority_weight(priority);
     let scaled = len as u64 * TAG_SCALE;
-    ((scaled + weight - 1) / weight).max(1)
+    scaled.div_ceil(weight).max(1)
 }
 
 fn data_queued_bytes(inner: &Inner) -> usize {
@@ -1068,9 +1072,11 @@ mod tests {
             .unwrap();
 
         let now = Instant::now();
-        let mut calls = 0usize;
+        // A Cell, not a plain counter: the closure mutably captures it for
+        // the whole test, so plain reads between polls would not borrowck.
+        let calls = std::cell::Cell::new(0usize);
         let mut reserve = |peer: SocketAddr, _| {
-            calls += 1;
+            calls.set(calls.get() + 1);
             if peer == slow {
                 Duration::from_millis(50)
             } else {
@@ -1081,18 +1087,18 @@ mod tests {
         // no cross-stream head-of-line blocking (RFC 9000 §2).
         let frame = mux.poll_ready(now, &mut reserve).unwrap();
         assert_eq!(frame.endpoint, fast);
-        assert_eq!(calls, 2, "both heads were offered one reservation");
+        assert_eq!(calls.get(), 2, "both heads were offered one reservation");
         assert_eq!(mux.next_deadline(), Some(now + Duration::from_millis(50)));
 
         // Before the deadline the slow frame stays booked, not re-reserved.
         assert!(mux.poll_ready(now, &mut reserve).is_none());
-        assert_eq!(calls, 2);
+        assert_eq!(calls.get(), 2);
         // At the deadline it is released without reserving again.
         let frame = mux
             .poll_ready(now + Duration::from_millis(50), &mut reserve)
             .unwrap();
         assert_eq!(frame.endpoint, slow);
-        assert_eq!(calls, 2);
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
