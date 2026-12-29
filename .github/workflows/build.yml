@@ -22,11 +22,11 @@ jobs:
   build:
     name: "Build (${{ inputs.target }})"
     runs-on: ubuntu-latest
-    # A tag push publishes its build as a release asset, which needs write
-    # access to the repository's contents. Branch builds only need to upload
-    # their artifact, so nothing else depends on this.
+    # Read-only on purpose: this workflow builds and uploads a workflow
+    # artifact, and nothing else. Releases are prepared, reviewed and published
+    # by hand, so the token must not be able to touch them even by accident.
     permissions:
-      contents: write
+      contents: read
 
     steps:
     - name: Checkout
@@ -251,25 +251,8 @@ jobs:
         path: ${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}
         if-no-files-found: error
 
-    # A tag is a release: the same build is attached to the GitHub release that
-    # carries that tag. The release itself stays a deliberate act - if nobody
-    # created one for the tag, this step says so and leaves the tag alone.
-    - name: Attach the build to the tag's release
-      if: ${{ github.ref_type == 'tag' }}
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        TAG: ${{ github.ref_name }}
-      run: |
-        set -euo pipefail
-        FILE="${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}"
-        if [[ ! -f "${FILE}" ]]; then
-          echo "Built file not found: ${FILE}" >&2
-          exit 1
-        fi
-        if ! gh release view "${TAG}" >/dev/null 2>&1; then
-          echo "No release for ${TAG}: tags are published by hand, nothing to attach to."
-          exit 0
-        fi
-        gh release upload "${TAG}" "${FILE}" --clobber
-        echo "Attached ${FILE} to release ${TAG}."
+    # No release step here by design. Every run - branch or tag - stops at the
+    # artifact above; publishing is a deliberate, reviewed act done by hand
+    # (gh release create / gh release upload, or the web UI). A tag push still
+    # builds, which is what makes it possible to install and check a candidate
+    # before anyone publishes it.
