@@ -32,8 +32,8 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path tunnel/rust/Cargo.toml --lib requested_crates_tests -- --nocapture
 
-  # The engine's own unit tests (pacing, Titanium, config, routing, the batched
-  # send path) need no Android SDK and no APK build, so they run here on every
+  # The engine's own unit tests (pacing, Titanium, config, routing, the send
+  # path) need no Android SDK and no APK build, so they run here on every
   # engine change instead of waiting for the ~5 minute Android job. The Android
   # build still runs the same suite; this job is the fast gate that names the
   # failing test.

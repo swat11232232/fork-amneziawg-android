@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::unix::AsyncFd;
-use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::{oneshot, watch, Mutex as AsyncMutex};
@@ -597,22 +596,10 @@ async fn tun_to_network(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        let mut packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-
-        // Pick up the rest of the burst the TUN already has queued. Those
-        // datagrams arrive within the same pacing quantum, so they should
-        // leave in one `sendmmsg` rather than one syscall each; nothing here
-        // waits, so a single packet still leaves immediately.
-        while packets.len() < MAX_SEND_BATCH {
-            let Some(read) = try_read_tun_packet(&tun, &mut input[..])? else {
-                break;
-            };
-            if read == 0 {
-                break;
-            }
-            packets.extend(encapsulate_packet(&state, &input[..read], &mut output[..]));
-        }
-
+        // One TUN read at a time: the loop returns to `read_tun_packet` as soon
+        // as this datagram has been sent, so a TUN burst is never drained into
+        // a local queue first and then pushed onto the wire in one go.
+        let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
         send_network_packets(&sockets, packets).await;
     }
 }
@@ -694,33 +681,6 @@ async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Resul
             Ok(Err(error)) => return Err(error),
             Err(_) => continue,
         }
-    }
-}
-
-/// Non-blocking variant of [`read_tun_packet`], used only to collect the rest
-/// of a burst that has already arrived. `Ok(None)` means the TUN has nothing
-/// more queued right now.
-fn try_read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<Option<usize>> {
-    let read = tun.try_io(Interest::READABLE, |inner| {
-        // SAFETY: `inner` owns the TUN descriptor for the duration of the call
-        // and `output` is a live buffer of the advertised length.
-        let result = unsafe {
-            libc::read(
-                inner.as_raw_fd(),
-                output.as_mut_ptr().cast(),
-                output.len(),
-            )
-        };
-        if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(result as usize)
-        }
-    });
-    match read {
-        Ok(read) => Ok(Some(read)),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        Err(error) => Err(error),
     }
 }
 
@@ -1045,7 +1005,7 @@ fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<Net
 }
 
 /// Handshake and cookie control traffic must not sit behind a backlog of paced
-/// data packets, and it is never batched. Classification is local only; the
+/// data packets, so it skips the pacing wait. Classification is local only; the
 /// bytes sent on the wire are unchanged.
 fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
     PacketClassifier::from_config(amnezia)
@@ -1058,107 +1018,34 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
         })
 }
 
-/// Number of datagrams one `sendmmsg` call may carry. Linux allows up to
-/// `UIO_MAXIOV` (1024) messages; 64 keeps the header/address arrays small,
-/// amortizes the syscall over a whole pacing quantum at any sane MTU, and
-/// matches the batch sizes other userspace WireGuard data paths use.
-const MAX_SEND_BATCH: usize = 64;
-
-/// Send every datagram the engine produced in this wake-up, coalescing each
-/// run of data packets that is ready *now* into one `sendmmsg`.
+/// Send every datagram the engine produced, one datagram at a time.
 ///
 /// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
-/// answers how long the caller may wait, and everything that is ready inside
-/// that same quantum leaves the machine in one syscall, including the rest of
-/// a TUN burst (which `tun_to_network` drains before calling here). Batching
-/// is independent of Titanium's state, so a run where nothing is ever delayed
-/// coalesces a whole timer tick's worth of datagrams just as well, and it
-/// never changes what reaches the wire: a refused, partial or unsupported
-/// `sendmmsg` falls back to the ordinary per-datagram path below, which also
-/// supplies the waiting when the socket buffer is full.
-async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    let mut batch: Vec<NetworkPacket> = Vec::with_capacity(MAX_SEND_BATCH);
-
-    for packet in packets {
-        if is_control_packet(&sockets.amnezia, &packet.bytes) {
-            flush_batch(sockets, &mut batch).await;
-            if let Some(socket) = sockets.for_address(packet.endpoint) {
-                send_single(&socket, &packet, &sockets.titanium).await;
-            }
-            continue;
-        }
-
-        let delay = sockets
-            .titanium
-            .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
-        if !delay.is_zero() {
-            // The schedule is now in the future: everything accumulated so far
-            // belongs to the quantum that just ended, so it leaves before the
-            // wait - otherwise the pacer would serialize itself again.
-            flush_batch(sockets, &mut batch).await;
-            tokio::time::sleep(delay).await;
-        }
-
-        // One `sendmmsg` call addresses one family at a time.
-        if batch.len() == MAX_SEND_BATCH
-            || batch
-                .last()
-                .is_some_and(|queued| queued.endpoint.is_ipv4() != packet.endpoint.is_ipv4())
-        {
-            flush_batch(sockets, &mut batch).await;
-        }
-        batch.push(packet);
-    }
-
-    flush_batch(sockets, &mut batch).await;
-}
-
-/// Deliver one accumulated batch, grouped by address family.
+/// answers how long the caller may wait, and that wait happens here, right
+/// before the datagram it was charged for. There is deliberately no `sendmmsg`
+/// batching on this path. A multi-datagram syscall hands the kernel a run of
+/// packets that leaves back to back at line rate, so a quantum's worth of
+/// datagrams reaches the bottleneck as one burst instead of at the spacing the
+/// pacer computed, and a slower hop (Wi-Fi, a shaped uplink, a busy middlebox)
+/// has to absorb that burst in its queue or drop it. The resulting loss and
+/// jitter hits exactly the flows pacing exists to protect, so the syscalls are
+/// the cheaper thing to spend.
 ///
-/// The grouping is a stable sort in place, so it allocates nothing and the
-/// per-family datagram order is preserved. A batch is one engine wake-up's
-/// worth of datagrams, so ordering the two families against each other carries
-/// no meaning (they are different sockets and, normally, different peers).
-async fn flush_batch(sockets: &SocketSet, batch: &mut Vec<NetworkPacket>) {
-    if batch.is_empty() {
-        return;
-    }
-    let mut queued = std::mem::take(batch);
-    queued.sort_by_key(|packet| packet.endpoint.is_ipv6());
-    let split = queued.partition_point(|packet| packet.endpoint.is_ipv4());
-
-    for group in [&queued[..split], &queued[split..]] {
-        let Some(first) = group.first() else {
-            continue;
-        };
-        let Some(socket) = sockets.for_address(first.endpoint) else {
-            continue;
-        };
-
-        let mut batched = 0usize;
-        if group.len() > 1 {
-            match send_batch(&socket, group) {
-                Ok(sent) => batched = sent.min(group.len()),
-                Err(error) => {
-                    // `Unsupported` means this platform has no batching and
-                    // `WouldBlock` means the fallback below is about to wait;
-                    // neither is worth a log line.
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock
-                    ) {
-                        eprintln!("[awg-rust] batched UDP send failed: {error}");
-                    }
-                }
+/// Control datagrams (handshakes, cookies) skip the pacing wait as before, and
+/// every datagram is handed to the socket in the order the engine produced it.
+async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
+    for packet in packets {
+        if !is_control_packet(&sockets.amnezia, &packet.bytes) {
+            let delay = sockets
+                .titanium
+                .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
         }
 
-        let now = Instant::now();
-        for packet in &group[..batched] {
-            sockets.titanium.on_send(packet.endpoint, now);
-        }
-        for packet in &group[batched..] {
-            send_single(&socket, packet, &sockets.titanium).await;
+        if let Some(socket) = sockets.for_address(packet.endpoint) {
+            send_single(&socket, &packet, &sockets.titanium).await;
         }
     }
 }
@@ -1179,73 +1066,6 @@ async fn send_single(socket: &UdpSocket, packet: &NetworkPacket, titanium: &Tita
             titanium.on_send_error(packet.endpoint);
         }
     }
-}
-
-/// Hand a whole batch to one `sendmmsg` syscall and report how many leading
-/// datagrams the kernel accepted.
-///
-/// Platforms without `sendmmsg` report `Unsupported`, so the caller's
-/// per-datagram fallback is the only path there.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, packets: &[NetworkPacket]) -> io::Result<usize> {
-    let count = packets.len().min(MAX_SEND_BATCH);
-    if count == 0 {
-        return Ok(0);
-    }
-
-    // `SockAddr` owns the kernel-format address, so no sockaddr is built by
-    // hand here. The vectors are fully built before any pointer into them is
-    // stored, and neither is reallocated afterwards.
-    let addresses: Vec<SockAddr> = packets
-        .iter()
-        .take(count)
-        .map(|packet| SockAddr::from(packet.endpoint))
-        .collect();
-    let mut vectors: Vec<libc::iovec> = Vec::with_capacity(count);
-    for packet in packets.iter().take(count) {
-        let bytes: &[u8] = &packet.bytes;
-        vectors.push(libc::iovec {
-            iov_base: bytes.as_ptr() as *mut libc::c_void,
-            iov_len: bytes.len(),
-        });
-    }
-    // SAFETY: `mmsghdr` is a plain C struct; an all-zero value whose pointers
-    // and lengths are filled in below is a valid initial state.
-    let mut messages: Vec<libc::mmsghdr> = std::iter::repeat_with(|| unsafe { std::mem::zeroed() })
-        .take(count)
-        .collect();
-    for (index, message) in messages.iter_mut().enumerate() {
-        message.msg_hdr.msg_name = addresses[index].as_ptr() as *mut libc::c_void;
-        message.msg_hdr.msg_namelen = addresses[index].len();
-        message.msg_hdr.msg_iov = &mut vectors[index] as *mut libc::iovec;
-        message.msg_hdr.msg_iovlen = 1;
-    }
-
-    // The raw syscall is used rather than a libc wrapper: `libc::sendmmsg` is
-    // not declared for every Android/target combination this crate builds for,
-    // while `SYS_sendmmsg` has existed on every kernel the engine runs on.
-    //
-    // SAFETY: the descriptor is owned by `socket` for the duration of the
-    // call, `messages` holds `count` initialised entries, and every message
-    // points at a live address and a live buffer owned by `packets`.
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_sendmmsg,
-            socket.as_raw_fd(),
-            messages.as_mut_ptr(),
-            count as libc::c_uint,
-            0 as libc::c_int,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sent as usize)
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn send_batch(_socket: &UdpSocket, _packets: &[NetworkPacket]) -> io::Result<usize> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
@@ -1305,12 +1125,10 @@ fn find(handle: i32) -> Option<Arc<EngineRecord>> {
 mod tests {
     use super::*;
 
-    /// The batched send path must deliver every datagram, in order, to the
-    /// address each message names - including several distinct peers in one
-    /// call.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    /// The send path must deliver every datagram, in order, to the address
+    /// each one names - including several distinct peers interleaved.
     #[test]
-    fn send_batch_delivers_every_datagram_to_its_own_endpoint() {
+    fn the_send_path_delivers_every_datagram_to_its_own_endpoint() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1341,8 +1159,11 @@ mod tests {
                 },
             ];
 
-            // A whole batch leaves through one sendmmsg call.
-            assert_eq!(send_batch(&sender, &packets).unwrap(), packets.len());
+            // Each datagram leaves on its own, in order.
+            let titanium = TitaniumPacer::new();
+            for packet in &packets {
+                send_single(&sender, packet, &titanium).await;
+            }
 
             let mut buffer = [0u8; 64];
             for expected in [b"one".as_slice(), b"three".as_slice()] {
@@ -1358,9 +1179,8 @@ mod tests {
         });
     }
 
-    /// Whatever the batch path does, the per-datagram fallback has to remain
-    /// available: the adapter is expected to use it for every single-datagram
-    /// batch, and for anything a `sendmmsg` call leaves unsent.
+    /// The per-datagram path is the only send path, so a lone datagram has to
+    /// reach its endpoint and its pacing wait has to live here.
     #[test]
     fn the_per_datagram_fallback_still_delivers() {
         let runtime = RuntimeBuilder::new_current_thread()
@@ -1377,8 +1197,8 @@ mod tests {
             };
             let titanium = TitaniumPacer::new();
 
-            // The adapter sends a one-datagram batch through the ordinary
-            // path, which is where the pacing wait lives.
+            // The adapter hands a single datagram to this path, which is where
+            // the pacing wait lives.
             send_single(&sender, &packet, &titanium).await;
 
             let mut buffer = [0u8; 16];

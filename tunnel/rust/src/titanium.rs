@@ -68,16 +68,18 @@
 //! 1.25 up-probe anyway, so a spurious exit costs a round and does not lock
 //! the pacer into a low rate.
 //!
-//! ## One quantum, one syscall
+//! ## One datagram, one send
 //!
 //! Pacing and transmission are separated on purpose. The pacer answers "how
 //! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine's UDP
-//! adapter coalesces everything that is ready within that same pacing quantum
-//! into a single `sendmmsg` (see `engine::send_network_packets`). That
-//! batching does not depend on Titanium being in any particular state: it is a
-//! property of the adapter, so a run where nothing is ever delayed coalesces a
-//! whole tick's worth of datagrams just as well, and control datagrams
-//! (handshakes, cookies) always bypass both the pacer and the batch.
+//! adapter waits exactly that long before handing a *single* datagram to the
+//! socket (see `engine::send_network_packets`). There is deliberately no
+//! `sendmmsg` batching: a multi-datagram syscall puts a whole quantum on the
+//! wire back to back, and that burst reaches a slower hop as queueing or loss,
+//! so the spacing the pacer computed would not survive the trip. Transmission
+//! stays independent of Titanium's state - a run where nothing is delayed is
+//! still one `send_to` per datagram, just without a wait - and control
+//! datagrams (handshakes, cookies) bypass the pacer entirely.
 //!
 //! ## Model details
 //!
@@ -747,8 +749,8 @@ impl TitaniumPacer {
 
     /// Reserve a sending slot and report how long the caller should wait
     /// before handing the datagram to the socket. Returning the delay instead
-    /// of sleeping lets the caller fill one pacing quantum with datagrams and
-    /// flush them in a single `sendmmsg`.
+    /// of sleeping keeps the pacer lock out of the wait, so the caller sleeps
+    /// for that one datagram and then sends it on its own.
     pub(crate) fn reserve(&self, endpoint: SocketAddr, bytes: usize, now: Instant) -> Duration {
         let mut peers = self.peers.lock();
         let peer = peers
