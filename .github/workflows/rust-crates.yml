@@ -124,3 +124,62 @@ jobs:
               message = line.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
               print(f"::error title=Rust test diagnostic::{message}")
           PY
+
+  # Advisory lint pass: clippy findings are reported as annotations but never
+  # block the build, because this engine intentionally keeps a few patterns
+  # (raw syscalls, manual FFI structs) that generic lints dislike.
+  lints:
+    name: "Clippy (advisory)"
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run clippy
+        continue-on-error: true
+        shell: bash
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -uo pipefail
+          cargo clippy --manifest-path tunnel/rust/Cargo.toml --all-targets \
+            --message-format short 2>&1 | tee "$RUNNER_TEMP/clippy.log" || true
+
+      - name: Surface clippy findings
+        if: always()
+        shell: bash
+        run: |
+          python3 - "$RUNNER_TEMP/clippy.log" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          log_path = pathlib.Path(sys.argv[1])
+          if not log_path.exists():
+              raise SystemExit(0)
+
+          lines = log_path.read_text(errors="replace").splitlines()
+          pattern = re.compile(r"^(warning|error)(\[|:)|clippy::")
+          findings = []
+          seen = set()
+          for line in lines:
+              stripped = line.strip()
+              if not pattern.search(stripped) or stripped in seen:
+                  continue
+              seen.add(stripped)
+              findings.append(stripped)
+          if not findings:
+              print("::notice title=Clippy::no findings")
+              raise SystemExit(0)
+          for finding in findings[:30]:
+              message = finding.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::warning title=Clippy::{message}")
+          if len(findings) > 30:
+              print(f"::notice title=Clippy::{len(findings) - 30} further findings skipped")
+          PY
