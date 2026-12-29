@@ -39,12 +39,17 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
-// HYDRA's drainer never sleeps longer than one pacing quantum before looking at
-// the streams again: a datagram queued by another task is already in the
-// scheduler, and a stream that is due sooner must not wait behind this
-// stream's longer deadline. One quantum matches Titanium's own granularity, so
-// the extra wakeups are noise next to the timer tick.
-const DRAIN_SLEEP_CAP: Duration = Duration::from_millis(5);
+// One HYDRA turn sends at most this many datagrams and holds the send gate for
+// at most this long before releasing it and yielding. QUIC stacks bound a write
+// pass the same way (a per-event send budget): a send path that owns the task
+// until its queues are empty starves everything else, and here "everything else"
+// includes packet reception, whose socket buffer then overflows and drops the
+// peer's traffic.
+const HYDRA_TURN_DATAGRAMS: usize = 64;
+const HYDRA_TURN_TIME: Duration = Duration::from_millis(2);
+// Bounded turns per send call. Whatever is left stays queued and is drained by
+// the next call, or by the timer tick when the tunnel goes quiet.
+const HYDRA_TURNS_PER_CALL: usize = 4;
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -536,7 +541,7 @@ async fn run_engine(
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
     let initial_packets = drain_initial_packets(&state);
-    send_network_packets(&sockets, initial_packets).await;
+    send_scheduled_packets(&sockets, initial_packets).await;
 
     let mut tasks = JoinSet::new();
     tasks.spawn(tun_to_network(
@@ -615,7 +620,7 @@ async fn tun_to_network(
         // as this datagram has been sent, so a TUN burst is never drained into
         // a local queue first and then pushed onto the wire in one go.
         let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-        send_network_packets(&sockets, packets).await;
+        send_scheduled_packets(&sockets, packets).await;
     }
 }
 
@@ -643,7 +648,10 @@ async fn network_to_tun(
             sockets.titanium.on_inbound(source, Instant::now());
         }
 
-        send_network_packets(&sockets, actions.network).await;
+        // The receive path sends directly: it must be able to return to
+        // `recv_from` no matter how busy the data path is, or inbound datagrams
+        // pile up in a socket buffer that has nobody to read it.
+        send_direct_packets(&sockets, actions.network).await;
 
         for packet in actions.tunnel {
             write_tun_packet(&tun, &tun_write_lock, &packet).await?;
@@ -665,7 +673,15 @@ async fn tunnel_timers(
         let now = Instant::now();
         sockets.titanium.tick(now);
         let packets = update_timers(&state, &sockets, &mut output[..]);
-        send_network_packets(&sockets, packets).await;
+        send_direct_packets(&sockets, packets).await;
+
+        // HYDRA liveness: the data path drains in bounded turns and may leave
+        // datagrams queued when the tunnel goes quiet. One turn per tick - only
+        // when no drain is already running - keeps them from being stranded
+        // without letting the timer sit behind the send path.
+        if let Some(turn) = sockets.hydra.try_drain_gate() {
+            drain_hydra_turn(&sockets, turn).await;
+        }
 
         // Titanium's feedback is the lock-free feed update_timers just
         // published: reading it costs a handful of atomic loads in this same
@@ -1051,33 +1067,28 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
         })
 }
 
-/// Send every datagram the engine produced through HYDRA, one datagram at a
-/// time.
+/// Send the datagrams of the data path through HYDRA.
 ///
-/// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
-/// answers how long the caller may wait, and that wait happens here, right
-/// before the datagram it was charged for. There is deliberately no `sendmmsg`
-/// batching on this path. A multi-datagram syscall hands the kernel a run of
-/// packets that leaves back to back at line rate, so a quantum's worth of
-/// datagrams reaches the bottleneck as one burst instead of at the spacing the
-/// pacer computed, and a slower hop (Wi-Fi, a shaped uplink, a busy middlebox)
-/// has to absorb that burst in its queue or drop it. The resulting loss and
-/// jitter hits exactly the flows pacing exists to protect, so the syscalls are
-/// the cheaper thing to spend.
+/// Control datagrams (handshakes, cookies) are sent immediately and never enter
+/// the multiplexer: a queued backlog must not delay them. Everything else is
+/// queued per peer connection, and the next datagram that leaves is the one
+/// whose Titanium deadline comes first, so a peer waiting on its pacing
+/// interval cannot hold back a peer that is already due. The pacing wait itself
+/// stays here, on the datagram it was charged for ([`TitaniumPacer::reserve`]),
+/// and there is deliberately no `sendmmsg` batching: a multi-datagram syscall
+/// puts a quantum's worth of packets on the wire back to back, and a slower hop
+/// then has to absorb that burst in its queue or drop it.
 ///
-/// Data datagrams enter [`HydraScheduler`], which multiplexes the peers' inner
-/// flows: the next datagram is the one whose pacing deadline comes first, so a
-/// paced stream never holds another stream's datagram back, and streams that
-/// are due together take turns by weight. Control datagrams (handshakes,
-/// cookies) skip both the multiplexer and the pacing wait, because a stream
-/// backlog must never delay them.
-async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
+/// Draining is bounded: [`HYDRA_TURNS_PER_CALL`] turns of at most
+/// [`HYDRA_TURN_DATAGRAMS`] datagrams and [`HYDRA_TURN_TIME`] each, with the gate
+/// released and the task yielded between turns. A send path that owns the task
+/// until every queue is empty starves reception; leftover datagrams stay queued
+/// and leave on the next call or on the timer tick.
+async fn send_scheduled_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
     let mut scheduled = Vec::with_capacity(packets.len());
     for packet in packets {
         if is_control_packet(&sockets.amnezia, &packet.bytes) {
-            if let Some(socket) = sockets.for_address(packet.endpoint) {
-                send_single(&socket, &packet, &sockets.titanium).await;
-            }
+            send_control(sockets, &packet).await;
         } else {
             scheduled.push(packet);
         }
@@ -1087,60 +1098,84 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
         return;
     }
 
-    // Queue before taking the gate. A datagram is then visible to whichever
-    // task ends up draining, so a producer that is stuck in its own pacing
-    // wait cannot keep another producer's datagram out of the scheduler - the
-    // cross-task half of HYDRA's no-head-of-line-blocking property.
     for packet in scheduled {
         if let Err(overflow) = sockets.hydra.enqueue(packet) {
-            // The stream's window is full (or the stream table is): send this
-            // one directly rather than dropping it or growing a queue without
-            // bound. Pacing still applies, because the wait lives on this path
-            // too.
-            let delay = sockets
-                .titanium
-                .reserve(overflow.endpoint, overflow.bytes.len(), Instant::now());
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            if let Some(socket) = sockets.for_address(overflow.endpoint) {
-                send_single(&socket, &overflow, &sockets.titanium).await;
-            }
+            // A window or the connection table is full: send this one directly
+            // rather than dropping it or growing a queue without bound. Pacing
+            // still applies, because the wait lives on this path too.
+            send_paced(sockets, &overflow).await;
         }
     }
 
-    // One drainer per engine: the gate makes the set of streams stable while it
-    // picks between them. Everything queued (by any task) leaves this loop, and
-    // a producer that loses the gate re-checks after it acquires it, so no
-    // datagram is left behind.
-    let _drain = sockets.hydra.drain_gate().await;
+    for _ in 0..HYDRA_TURNS_PER_CALL {
+        let turn = sockets.hydra.drain_gate().await;
+        if !drain_hydra_turn(sockets, turn).await {
+            return;
+        }
+        // Something is still queued: give the runtime and the other tasks a
+        // turn before taking the send gate again.
+        tokio::task::yield_now().await;
+    }
+}
 
-    loop {
+/// Send the datagrams of a latency-critical path (the receive loops and the
+/// timer) without touching HYDRA's gate: control immediately, data after its
+/// own pacing wait, in the order the engine produced them.
+///
+/// These paths must never block behind the data path's drain. A receive loop
+/// that waits for the send path stops calling `recv_from`, the socket buffer
+/// fills, and the peer's datagrams - handshakes included - are dropped by the
+/// kernel.
+async fn send_direct_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
+    for packet in packets {
+        if is_control_packet(&sockets.amnezia, &packet.bytes) {
+            send_control(sockets, &packet).await;
+        } else {
+            send_paced(sockets, &packet).await;
+        }
+    }
+}
+
+/// One bounded HYDRA turn: at most [`HYDRA_TURN_DATAGRAMS`] datagrams or
+/// [`HYDRA_TURN_TIME`], whichever comes first. Returns whether anything is still
+/// queued.
+async fn drain_hydra_turn(
+    sockets: &SocketSet,
+    _turn: tokio::sync::MutexGuard<'_, ()>,
+) -> bool {
+    let deadline = Instant::now() + HYDRA_TURN_TIME;
+    let mut sent = 0usize;
+    while sent < HYDRA_TURN_DATAGRAMS && Instant::now() < deadline {
         match sockets.hydra.select(&sockets.titanium, Instant::now()) {
-            Selection::Idle => break,
-            Selection::Wait(when) => {
-                let delay = when
-                    .saturating_duration_since(Instant::now())
-                    .min(DRAIN_SLEEP_CAP);
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-            }
+            Selection::Idle => return false,
             Selection::Ready(packet) => {
-                // The scheduler picked the stream that is due first; the
-                // reservation is still Titanium's, and it advances that peer's
-                // schedule by exactly this datagram.
-                let delay = sockets
-                    .titanium
-                    .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
-                if !delay.is_zero() {
-                    tokio::time::sleep(delay).await;
-                }
-                if let Some(socket) = sockets.for_address(packet.endpoint) {
-                    send_single(&socket, &packet, &sockets.titanium).await;
-                }
+                send_paced(sockets, &packet).await;
+                sent += 1;
             }
         }
+    }
+    sockets.hydra.pending()
+}
+
+/// Send one datagram now, without a pacing wait. Control traffic only.
+async fn send_control(sockets: &SocketSet, packet: &NetworkPacket) {
+    if let Some(socket) = sockets.for_address(packet.endpoint) {
+        send_single(&socket, packet, &sockets.titanium).await;
+    }
+}
+
+/// Send one datagram after its pacing wait: Titanium answers how long the caller
+/// may wait, and the wait happens here, right before the datagram it was charged
+/// for.
+async fn send_paced(sockets: &SocketSet, packet: &NetworkPacket) {
+    let delay = sockets
+        .titanium
+        .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    if let Some(socket) = sockets.for_address(packet.endpoint) {
+        send_single(&socket, packet, &sockets.titanium).await;
     }
 }
 

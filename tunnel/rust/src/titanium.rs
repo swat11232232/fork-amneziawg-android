@@ -73,7 +73,7 @@
 //! Pacing and transmission are separated on purpose. The pacer answers "how
 //! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine's UDP
 //! adapter waits exactly that long before handing a *single* datagram to the
-//! socket (see `engine::send_network_packets`). There is deliberately no
+//! socket (see `engine::send_paced`). There is deliberately no
 //! `sendmmsg` batching: a multi-datagram syscall puts a whole quantum on the
 //! wire back to back, and that burst reaches a slower hop as queueing or loss,
 //! so the spacing the pacer computed would not survive the trip. Transmission
@@ -81,16 +81,18 @@
 //! still one `send_to` per datagram, just without a wait - and control
 //! datagrams (handshakes, cookies) bypass the pacer entirely.
 //!
-//! ## Multiplexed streams above the pacer
+//! ## Multiplexed connections above the pacer
 //!
-//! Streams are multiplexed *above* Titanium, not inside it. HYDRA
-//! (`crate::hydra`) asks [`TitaniumPacer::next_eligible`] when each queued
-//! stream may send, picks the earliest one, and only then commits that
-//! datagram's reservation with [`TitaniumPacer::reserve`]. Titanium therefore
-//! stays the single per-peer rate authority - one schedule, one bandwidth model
-//! per endpoint - while the scheduler holds no pacing state of its own, and a
-//! stream that is waiting on its interval cannot hold back another stream whose
-//! deadline has already passed.
+//! Connections are multiplexed *above* Titanium, not inside it. HYDRA
+//! (`crate::hydra`) asks [`TitaniumPacer::next_eligible`] which peer may send
+//! first, picks that connection, and only then commits the datagram's
+//! reservation with [`TitaniumPacer::reserve`]. Titanium therefore stays the
+//! single per-peer rate authority - one schedule, one bandwidth model per
+//! endpoint - while the scheduler holds no pacing state of its own, and a peer
+//! waiting on its interval cannot hold back a peer whose deadline has already
+//! passed. Within a connection, datagrams keep their order: WireGuard's replay
+//! window tolerates only a bounded spread of counters, so a scheduler must not
+//! create one.
 //!
 //! ## Model details
 //!
@@ -810,9 +812,11 @@ impl TitaniumPacer {
     /// eligible immediately: their controller does not exist yet, and
     /// [`TitaniumPacer::reserve`] will create it at the front of its schedule.
     ///
-    /// HYDRA (see `crate::hydra`) uses this to order streams by pacing deadline
-    /// rather than by arrival, which is what removes head-of-line blocking
-    /// between a paced stream and an idle one.
+    /// HYDRA (see `crate::hydra`) uses this to order peer connections by pacing
+    /// deadline rather than by arrival, which is what removes head-of-line
+    /// blocking between a paced peer and an idle one. A connection's own
+    /// datagrams keep their order: the receiver's replay window tolerates only a
+    /// bounded spread of counters.
     pub(crate) fn next_eligible(&self, endpoint: SocketAddr, now: Instant) -> Instant {
         match self.peers.lock().get(&endpoint) {
             Some(peer) => peer.controller.next_eligible(now),
