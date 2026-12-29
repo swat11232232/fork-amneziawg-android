@@ -460,6 +460,10 @@ struct SocketSet {
     // Lock-free counters the engine timer publishes and Titanium folds into
     // its controllers on the same tick.
     pacing_feed: Arc<PacingFeed>,
+    // HYDRA multiplexer: producers enqueue datagrams into per-endpoint
+    // streams; the dedicated HYDRA pump task (see `hydra_pump`) is the only
+    // sender, scheduling frames across streams under Titanium pacing.
+    hydra: Arc<HydraMux>,
 }
 
 impl SocketSet {
