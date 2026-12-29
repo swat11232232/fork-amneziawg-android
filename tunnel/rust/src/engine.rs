@@ -1406,7 +1406,8 @@ mod tests {
         ) -> Vec<u8> {
             let mut packet = vec![0u8; 28 + payload.len()];
             packet[0] = 0x45;
-            packet[2..4].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+            let total_len = packet.len() as u16;
+            packet[2..4].copy_from_slice(&total_len.to_be_bytes());
             packet[8] = 64;
             packet[9] = 17;
             packet[12..16].copy_from_slice(&src);

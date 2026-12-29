@@ -332,8 +332,8 @@ fn parse_ipv6(packet: &[u8]) -> Option<ParsedIp<'_>> {
 /// AllowedIPs check after WPACK decoding.
 pub(crate) fn packet_source_address(packet: &[u8]) -> Option<IpAddr> {
     match packet.first()? >> 4 {
-        4 if packet.len() >= 16 => Some(IpAddr::V4(packet[12..16].try_into().ok()?)),
-        6 if packet.len() >= 24 => Some(IpAddr::V6(packet[8..24].try_into().ok()?)),
+        4 if packet.len() >= 16 => Some(IpAddr::V4(<[u8; 4]>::try_from(&packet[12..16]).ok()?)),
+        6 if packet.len() >= 24 => Some(IpAddr::V6(<[u8; 16]>::try_from(&packet[8..24]).ok()?)),
         _ => None,
     }
 }
@@ -782,7 +782,8 @@ mod tests {
     fn tcp_packet(seq: u32, payload: &[u8]) -> Vec<u8> {
         let mut packet = vec![0u8; 40 + payload.len()];
         packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+        let total_len = packet.len() as u16;
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
         packet[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
         packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
         packet[8] = 64;
@@ -810,7 +811,8 @@ mod tests {
         };
         packet[0] = (family << 4) | if family == 4 { 5 } else { 0 };
         if family == 4 {
-            packet[2..4].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+            let total_len = packet.len() as u16;
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
             packet[8] = 64;
             packet[9] = PROTO_UDP;
             packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
@@ -819,8 +821,8 @@ mod tests {
             packet[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
             packet[6] = PROTO_UDP;
             packet[7] = 64;
-            packet[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8][..4].repeat(4));
-            packet[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8][..4].repeat(4));
+            packet[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0x20, 0x01, 0x0d, 0xb8, 0x20, 0x01, 0x0d, 0xb8, 0x20, 0x01, 0x0d, 0xb8]);
+            packet[24..40].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0x20, 0x01, 0x0d, 0xb8, 0x20, 0x01, 0x0d, 0xb8, 0x20, 0x01, 0x0d, 0xb8]);
         }
         packet[l4..l4 + 2].copy_from_slice(&sport.to_be_bytes());
         packet[l4 + 2..l4 + 4].copy_from_slice(&dport.to_be_bytes());
@@ -836,7 +838,8 @@ mod tests {
     fn icmp_packet(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
         let mut packet = vec![0u8; 28 + payload.len()];
         packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+        let total_len = packet.len() as u16;
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
         packet[8] = 64;
         packet[9] = PROTO_ICMP;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);

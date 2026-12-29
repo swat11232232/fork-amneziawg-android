@@ -136,8 +136,8 @@ pub(crate) fn flow_key(packet: &[u8]) -> Option<FlowKey> {
             let protocol = packet[9];
             let (src_port, dst_port) = ports_at(packet, ihl, protocol);
             Some(FlowKey {
-                src: IpAddr::V4(packet[12..16].try_into().ok()?),
-                dst: IpAddr::V4(packet[16..20].try_into().ok()?),
+                src: IpAddr::V4(<[u8; 4]>::try_from(&packet[12..16]).ok()?),
+                dst: IpAddr::V4(<[u8; 4]>::try_from(&packet[16..20]).ok()?),
                 protocol,
                 src_port,
                 dst_port,
@@ -152,8 +152,8 @@ pub(crate) fn flow_key(packet: &[u8]) -> Option<FlowKey> {
             let protocol = packet[6];
             let (src_port, dst_port) = ports_at(packet, 40, protocol);
             Some(FlowKey {
-                src: IpAddr::V6(packet[8..24].try_into().ok()?),
-                dst: IpAddr::V6(packet[24..40].try_into().ok()?),
+                src: IpAddr::V6(<[u8; 16]>::try_from(&packet[8..24]).ok()?),
+                dst: IpAddr::V6(<[u8; 16]>::try_from(&packet[24..40]).ok()?),
                 protocol,
                 src_port,
                 dst_port,
@@ -688,10 +688,9 @@ impl HydraEndpoint {
             }
             candidates.sort_unstable();
             if let Some(last) = self.last_served {
-                if let Some(pos) = candidates.partition_point(|id| *id <= last) {
-                    if pos < candidates.len() {
-                        return Some(candidates[pos]);
-                    }
+                let pos = candidates.partition_point(|id| *id <= last);
+                if pos < candidates.len() {
+                    return Some(candidates[pos]);
                 }
             }
             return candidates.first().copied();
@@ -738,7 +737,7 @@ impl HydraEndpoint {
             let remaining = total.saturating_sub(offset as usize);
             // Frame overhead: type + length varints and the DATA fields.
             let overhead = varint_len(FRAME_DATA)
-                + varint_len(capacity)
+                + varint_len(capacity as u64)
                 + varint_len(stream_id)
                 + varint_len(seq)
                 + varint_len(offset)
@@ -1072,7 +1071,7 @@ fn valid_header(datagram: &[u8]) -> bool {
     if total != datagram.len() {
         return false;
     }
-    if datagram[12..16] != MAGIC.as_slice() {
+    if &datagram[12..16] != MAGIC.as_slice() {
         return false;
     }
     let stored = u16::from_be_bytes([datagram[10], datagram[11]]);
@@ -1275,7 +1274,8 @@ mod tests {
     fn ipv4_udp(src_port: u16, dst_port: u16, payload_len: usize) -> Vec<u8> {
         let mut packet = vec![0u8; 28 + payload_len];
         packet[0] = 0x45;
-        packet[2..4].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+        let total_len = packet.len() as u16;
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
         packet[8] = 64;
         packet[9] = 17;
         packet[12..16].copy_from_slice(&[10, 0, 0, 2]);
