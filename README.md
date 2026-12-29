@@ -1,3 +1,5 @@
+# ⚠️ Code has been realized with Claude Fable
+
 # Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg)
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
