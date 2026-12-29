@@ -68,16 +68,17 @@
 //! 1.25 up-probe anyway, so a spurious exit costs a round and does not lock
 //! the pacer into a low rate.
 //!
-//! ## One quantum, one syscall
+//! ## One quantum, one datagram
 //!
 //! Pacing and transmission are separated on purpose. The pacer answers "how
-//! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine's UDP
-//! adapter coalesces everything that is ready within that same pacing quantum
-//! into a single `sendmmsg` (see `engine::send_network_packets`). That
-//! batching does not depend on Titanium being in any particular state: it is a
-//! property of the adapter, so a run where nothing is ever delayed coalesces a
-//! whole tick's worth of datagrams just as well, and control datagrams
-//! (handshakes, cookies) always bypass both the pacer and the batch.
+//! long may the caller wait" ([`TitaniumPacer::reserve`]) and the engine
+//! sends one `send_to` per datagram, waiting out the reported delay first
+//! (see `engine::send_network_packets`). Datagram coalescing is not the
+//! socket adapter's job any more: HYDRA (`crate::hydra`) packs whole TUN
+//! bursts into single datagrams before WireGuard encryption, which saves
+//! the per-packet transport overhead on top of the syscall. That packing
+//! does not depend on Titanium being in any particular state, and control
+//! datagrams (handshakes, cookies) always bypass the pacer.
 //!
 //! ## Model details
 //!
@@ -747,8 +748,8 @@ impl TitaniumPacer {
 
     /// Reserve a sending slot and report how long the caller should wait
     /// before handing the datagram to the socket. Returning the delay instead
-    /// of sleeping lets the caller fill one pacing quantum with datagrams and
-    /// flush them in a single `sendmmsg`.
+    /// of sleeping keeps the wait decision in the pacer, where the model
+    /// state lives; the caller sleeps, then sends one datagram.
     pub(crate) fn reserve(&self, endpoint: SocketAddr, bytes: usize, now: Instant) -> Duration {
         let mut peers = self.peers.lock();
         let peer = peers

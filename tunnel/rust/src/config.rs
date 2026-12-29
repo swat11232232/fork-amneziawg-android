@@ -72,6 +72,13 @@ pub(crate) struct PeerConfig {
 pub(crate) struct ParsedConfig {
     pub(crate) private_key: [u8; 32],
     pub(crate) listen_port: u16,
+    /// HYDRA stream multiplexing inside the WireGuard transport payload
+    /// (see `hydra`). Both ends of a tunnel must agree; default off keeps
+    /// stock AmneziaWG interoperability. `wpack=on` implies it.
+    pub(crate) hydra: bool,
+    /// WPACK header compression of TUN packets (see `wpack`). Only
+    /// meaningful with HYDRA, which it implies. Default off.
+    pub(crate) wpack: bool,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
     /// SHA3-256 of the exact userspace config string this struct was parsed
@@ -90,6 +97,14 @@ pub(crate) fn sha3_256(data: &[u8]) -> [u8; 32] {
     let mut output = [0u8; 32];
     output.copy_from_slice(&digest);
     output
+}
+
+fn parse_on_off(value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" | "true" | "yes" => Ok(true),
+        "off" | "0" | "false" | "no" => Ok(false),
+        _ => Err("invalid on/off flag".to_owned()),
+    }
 }
 
 fn parse_key(value: &str) -> Result<[u8; 32], String> {
@@ -137,6 +152,8 @@ fn is_amnezia_key(key: &str) -> bool {
 pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String> {
     let mut private_key: Option<Zeroizing<[u8; 32]>> = None;
     let mut listen_port = 0;
+    let mut hydra = false;
+    let mut wpack = false;
     let mut interface_amnezia = Zeroizing::new(String::new());
     let mut peers = Vec::new();
     let mut seen_public_keys = HashSet::new();
@@ -217,6 +234,8 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                     .parse::<u16>()
                     .map_err(|_| "invalid UDP listen port".to_owned())?;
             }
+            "hydra" => hydra = parse_on_off(value)?,
+            "wpack" => wpack = parse_on_off(value)?,
             "fwmark" => {
                 value
                     .parse::<u32>()
@@ -248,6 +267,8 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     Ok(ParsedConfig {
         private_key: *private_key,
         listen_port,
+        hydra,
+        wpack,
         amnezia,
         peers,
         config_sha3_256: sha3_256(input.as_bytes()),
@@ -377,6 +398,36 @@ mod tests {
         assert_eq!(select_route(&routes, "8.8.8.8".parse().unwrap()), Some(0));
         assert_eq!(select_route(&routes, "2001:db8::1".parse().unwrap()), Some(3));
         assert_eq!(select_route(&routes, "2001:4860::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn parses_hydra_and_wpack_flags() {
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nhydra=on\nwpack=1\npublic_key={PRIVATE_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let parsed = parse_userspace_config(&config).expect("valid UAPI settings");
+        assert!(parsed.hydra);
+        assert!(parsed.wpack);
+    }
+
+    #[test]
+    fn hydra_and_wpack_default_off_for_stock_interop() {
+        let config = format!(
+            "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let parsed = parse_userspace_config(&config).expect("valid UAPI settings");
+        assert!(!parsed.hydra);
+        assert!(!parsed.wpack);
+    }
+
+    #[test]
+    fn rejects_invalid_hydra_and_wpack_flags() {
+        for flag in ["hydra", "wpack"] {
+            let config = format!(
+                "private_key={PRIVATE_KEY}\n{flag}=maybe\npublic_key={PRIVATE_KEY}\nallowed_ip=0.0.0.0/0\n"
+            );
+            assert!(parse_userspace_config(&config).is_err(), "{flag}");
+        }
     }
 
     #[test]

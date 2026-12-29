@@ -1,4 +1,6 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::HydraEndpoint;
+use crate::wpack::{packet_source_address, WpackDecoder, WpackEncoder};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -39,6 +41,9 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+/// TUN packets opportunistically pulled (non-blocking) into one HYDRA
+/// coalescing round. This never waits, so it cannot add latency.
+const HYDRA_TUN_BURST: usize = 32;
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -46,9 +51,20 @@ struct PeerRuntime {
     allowed_ips: Vec<IpPrefix>,
     amnezia: Amnezia3Config,
     tunnel: Tunn,
+    /// HYDRA multiplexer/demultiplexer for this peer (only exercised when
+    /// `EngineState::hydra_enabled`), and its WPACK codec pair. They are
+    /// constructed unconditionally so peer setup has one shape; with
+    /// HYDRA off they simply never see a packet.
+    hydra: HydraEndpoint,
+    wpack_tx: WpackEncoder,
+    wpack_rx: WpackDecoder,
 }
 
 struct EngineState {
+    /// HYDRA enabled (explicitly, or implied by WPACK): TUN payload is
+    /// multiplexed into HYDRA datagrams inside WG transport packets.
+    hydra_enabled: bool,
+    wpack_enabled: bool,
     peers: Vec<PeerRuntime>,
     routes: Vec<Route>,
     peer_index_by_key: HashMap<[u8; 32], usize>,
@@ -104,6 +120,8 @@ impl EngineRecord {
         let local_public_key = PublicKey::from(&private_key);
         let rate_limiter = Arc::new(RateLimiter::new(&local_public_key, HANDSHAKE_RATE_LIMIT));
         let interface_amnezia = parsed.amnezia.clone();
+        let hydra_enabled = parsed.hydra || parsed.wpack;
+        let wpack_enabled = parsed.wpack;
         let mut used_indices = HashSet::with_capacity(parsed.peers.len());
         let mut peers = Vec::with_capacity(parsed.peers.len());
         let mut routes = Vec::new();
@@ -142,8 +160,15 @@ impl EngineRecord {
                 public_key: peer_config.public_key,
                 endpoint: peer_config.endpoint,
                 allowed_ips,
-                amnezia: peer_amnezia,
+                amnezia: peer_amnezia.clone(),
                 tunnel,
+                hydra: HydraEndpoint::new(
+                    getrandom::u32().unwrap_or(0x2545_f491),
+                    hydra_datagram_budget(&peer_amnezia),
+                    wpack_enabled,
+                ),
+                wpack_tx: WpackEncoder::new(),
+                wpack_rx: WpackDecoder::new(),
             });
         }
 
@@ -177,6 +202,8 @@ impl EngineRecord {
 
         Ok(Self {
             state: Arc::new(Mutex::new(EngineState {
+                hydra_enabled,
+                wpack_enabled,
                 peers,
                 routes,
                 peer_index_by_key,
@@ -366,6 +393,19 @@ impl EngineRecord {
     }
 }
 
+/// Largest plaintext HYDRA datagram for a peer: the interface MTU minus
+/// WireGuard transport header/tag, S4 padding headroom and the outer
+/// UDP/IP headers, clamped to a sane range. Smaller datagrams fragment
+/// at the HYDRA layer; larger ones would fragment at the IP layer.
+fn hydra_datagram_budget(amnezia: &Amnezia3Config) -> usize {
+    let mtu = if amnezia.mtu == 0 {
+        1280
+    } else {
+        amnezia.mtu as usize
+    };
+    mtu.saturating_sub(96).clamp(256, 9000)
+}
+
 fn validate_buffer_requirements(config: &Amnezia3Config) -> Result<(), String> {
     for (field, padding, message_size) in [
         ("s1", config.paddings.s1, 148usize),
@@ -456,6 +496,7 @@ struct SocketSet {
     v4: Arc<UdpSocket>,
     v6: Option<Arc<UdpSocket>>,
     amnezia: Amnezia3Config,
+    hydra_enabled: bool,
     titanium: Arc<TitaniumPacer>,
     // Lock-free counters the engine timer publishes and Titanium folds into
     // its controllers on the same tick.
@@ -510,11 +551,15 @@ async fn run_engine(
         }
     };
 
-    let amnezia = state.lock().amnezia.clone();
+    let (amnezia, hydra_enabled) = {
+        let state = state.lock();
+        (state.amnezia.clone(), state.hydra_enabled)
+    };
     let sockets = SocketSet {
         v4: udp4,
         v6: udp6,
         amnezia,
+        hydra_enabled,
         titanium: Arc::new(TitaniumPacer::new()),
         pacing_feed,
     };
@@ -597,21 +642,23 @@ async fn tun_to_network(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        let mut packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
-
-        // Pick up the rest of the burst the TUN already has queued. Those
-        // datagrams arrive within the same pacing quantum, so they should
-        // leave in one `sendmmsg` rather than one syscall each; nothing here
-        // waits, so a single packet still leaves immediately.
-        while packets.len() < MAX_SEND_BATCH {
-            let Some(read) = try_read_tun_packet(&tun, &mut input[..])? else {
-                break;
-            };
-            if read == 0 {
-                break;
+        let packets = if sockets.hydra_enabled {
+            // Queue the packet on its flow's HYDRA stream, then pull the
+            // rest of an already-queued TUN burst into the same coalescing
+            // round (non-blocking: a lone packet still leaves at once).
+            // drain_hydra_packets packs the queued messages into as few
+            // datagrams as the MTU budget allows.
+            push_hydra_packet(&state, &input[..read]);
+            for _ in 0..HYDRA_TUN_BURST {
+                match try_read_tun_packet(&tun, &mut input[..])? {
+                    Some(0) | None => break,
+                    Some(burst_read) => push_hydra_packet(&state, &input[..burst_read]),
+                }
             }
-            packets.extend(encapsulate_packet(&state, &input[..read], &mut output[..]));
-        }
+            drain_hydra_packets(&state, &mut output[..])
+        } else {
+            encapsulate_packet(&state, &input[..read], &mut output[..])
+        };
 
         send_network_packets(&sockets, packets).await;
     }
@@ -643,6 +690,14 @@ async fn network_to_tun(
 
         send_network_packets(&sockets, actions.network).await;
 
+        if sockets.hydra_enabled {
+            // Window advertisements earned by consuming inbound DATA ride
+            // the next outbound datagram; an otherwise idle tunnel would
+            // strand the peer's send window, so drain control now.
+            let control = drain_hydra_packets(&state, &mut output[..]);
+            send_network_packets(&sockets, control).await;
+        }
+
         for packet in actions.tunnel {
             write_tun_packet(&tun, &tun_write_lock, &packet).await?;
         }
@@ -662,7 +717,10 @@ async fn tunnel_timers(
         interval.tick().await;
         let now = Instant::now();
         sockets.titanium.tick(now);
-        let packets = update_timers(&state, &sockets, &mut output[..]);
+        let mut packets = update_timers(&state, &sockets, &mut output[..]);
+        if sockets.hydra_enabled {
+            packets.extend(drain_hydra_packets(&state, &mut output[..]));
+        }
         send_network_packets(&sockets, packets).await;
 
         // Titanium's feedback is the lock-free feed update_timers just
@@ -697,9 +755,10 @@ async fn read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Resul
     }
 }
 
-/// Non-blocking variant of [`read_tun_packet`], used only to collect the rest
-/// of a burst that has already arrived. `Ok(None)` means the TUN has nothing
-/// more queued right now.
+/// Non-blocking variant of [`read_tun_packet`], used only by the HYDRA path
+/// in `tun_to_network` to collect the rest of a burst that has already
+/// arrived into the same coalescing round. `Ok(None)` means the TUN has
+/// nothing more queued right now; this never waits.
 fn try_read_tun_packet(tun: &AsyncFd<OwnedFd>, output: &mut [u8]) -> io::Result<Option<usize>> {
     let read = tun.try_io(Interest::READABLE, |inner| {
         // SAFETY: `inner` owns the TUN descriptor for the duration of the call
@@ -782,6 +841,81 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
     }
 }
 
+/// Queue one TUN packet onto its flow's HYDRA stream (WPACK-compressing it
+/// first when enabled). Routing uses the real IP destination, before any
+/// compression. The message leaves only when `drain_hydra_packets` runs —
+/// possibly dropping here if the stream/queue is out of credit.
+fn push_hydra_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8]) {
+    let Some(destination) = Tunn::dst_address(packet) else {
+        return;
+    };
+    let mut state = state.lock();
+    let wpack_enabled = state.wpack_enabled;
+    let Some(peer_index) = select_route(&state.routes, destination) else {
+        return;
+    };
+    let peer = &mut state.peers[peer_index];
+    let payload = if wpack_enabled {
+        peer.wpack_tx.encode(packet)
+    } else {
+        packet.to_vec()
+    };
+    let (stream_id, _priority) = peer.hydra.stream_for_packet(packet);
+    peer.hydra.push_message(stream_id, payload);
+}
+
+/// Turn every queued HYDRA datagram of every peer into WireGuard network
+/// packets: one `Tunn::encapsulate` per datagram. Control packets the
+/// tunnel emits instead of a transport packet (handshake initiation while
+/// a datagram waits for a session) ride along exactly as on the legacy
+/// path, via the drained peer queue.
+fn drain_hydra_packets(
+    state: &Arc<Mutex<EngineState>>,
+    output: &mut [u8],
+) -> Vec<NetworkPacket> {
+    let mut state = state.lock();
+    let mut packets = Vec::new();
+    for peer in &mut state.peers {
+        for datagram in peer.hydra.drain_datagrams() {
+            if let TunnResult::WriteToNetwork(bytes) = peer.tunnel.encapsulate(&datagram, output)
+            {
+                let packet = Bytes::copy_from_slice(bytes);
+                let mut queued = drain_peer_queue(&mut peer.tunnel);
+                queued.push(packet);
+                packets.extend(network_packets(peer.endpoint, queued));
+            }
+        }
+    }
+    packets
+}
+
+/// Demultiplex one decrypted transport payload back to TUN IP packets:
+/// HYDRA reassembly first, WPACK decoding second, then the AllowedIPs
+/// check on the *real* source (the address `Tunn` reports for a HYDRA
+/// datagram is its shim header, not a peer address).
+fn hydra_tunnel_packets(
+    peer: &mut PeerRuntime,
+    datagram: &[u8],
+    wpack_enabled: bool,
+) -> Vec<Bytes> {
+    let mut packets = Vec::new();
+    for message in peer.hydra.feed_datagram(datagram) {
+        let ip_packet = if wpack_enabled {
+            peer.wpack_rx.decode(&message.data)
+        } else {
+            Some(message.data)
+        };
+        if let Some(ip_packet) = ip_packet {
+            if packet_source_address(&ip_packet)
+                .is_some_and(|source| source_is_allowed(&peer.allowed_ips, source))
+            {
+                packets.push(Bytes::from(ip_packet));
+            }
+        }
+    }
+    packets
+}
+
 fn decapsulate_packet(
     state: &Arc<Mutex<EngineState>>,
     source: SocketAddr,
@@ -789,6 +923,8 @@ fn decapsulate_packet(
     output: &mut [u8],
 ) -> PacketActions {
     let mut state = state.lock();
+    let hydra_enabled = state.hydra_enabled;
+    let wpack_enabled = state.wpack_enabled;
     let mut actions = PacketActions::default();
     if packet.is_empty() {
         // awgtun treats an empty slice as a request to drain its outgoing queue,
@@ -884,7 +1020,10 @@ fn decapsulate_packet(
             TunnResult::WriteToTunnelV4(bytes, source_ip) => {
                 accepted = true;
                 authenticated = true;
-                if source_is_allowed(&peer.allowed_ips, IpAddr::V4(source_ip)) {
+                if hydra_enabled {
+                    tunnel_packets
+                        .extend(hydra_tunnel_packets(peer, bytes, wpack_enabled));
+                } else if source_is_allowed(&peer.allowed_ips, IpAddr::V4(source_ip)) {
                     tunnel_packets.push(Bytes::copy_from_slice(bytes));
                 }
                 break;
@@ -892,7 +1031,10 @@ fn decapsulate_packet(
             TunnResult::WriteToTunnelV6(bytes, source_ip) => {
                 accepted = true;
                 authenticated = true;
-                if source_is_allowed(&peer.allowed_ips, IpAddr::V6(source_ip)) {
+                if hydra_enabled {
+                    tunnel_packets
+                        .extend(hydra_tunnel_packets(peer, bytes, wpack_enabled));
+                } else if source_is_allowed(&peer.allowed_ips, IpAddr::V6(source_ip)) {
                     tunnel_packets.push(Bytes::copy_from_slice(bytes));
                 }
                 break;
@@ -1044,9 +1186,9 @@ fn network_packets(endpoint: Option<SocketAddr>, packets: Vec<Bytes>) -> Vec<Net
         .collect()
 }
 
-/// Handshake and cookie control traffic must not sit behind a backlog of paced
-/// data packets, and it is never batched. Classification is local only; the
-/// bytes sent on the wire are unchanged.
+/// Handshake and cookie control traffic must not sit behind a backlog of
+/// paced data datagrams, and it is never paced. Classification is local
+/// only; the bytes sent on the wire are unchanged.
 fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
     PacketClassifier::from_config(amnezia)
         .classify(bytes)
@@ -1058,30 +1200,18 @@ fn is_control_packet(amnezia: &Amnezia3Config, bytes: &[u8]) -> bool {
         })
 }
 
-/// Number of datagrams one `sendmmsg` call may carry. Linux allows up to
-/// `UIO_MAXIOV` (1024) messages; 64 keeps the header/address arrays small,
-/// amortizes the syscall over a whole pacing quantum at any sane MTU, and
-/// matches the batch sizes other userspace WireGuard data paths use.
-const MAX_SEND_BATCH: usize = 64;
-
-/// Send every datagram the engine produced in this wake-up, coalescing each
-/// run of data packets that is ready *now* into one `sendmmsg`.
+/// Send every datagram the engine produced, one `send_to` each.
 ///
-/// This is the second half of the pacing design: [`TitaniumPacer::reserve`]
-/// answers how long the caller may wait, and everything that is ready inside
-/// that same quantum leaves the machine in one syscall, including the rest of
-/// a TUN burst (which `tun_to_network` drains before calling here). Batching
-/// is independent of Titanium's state, so a run where nothing is ever delayed
-/// coalesces a whole timer tick's worth of datagrams just as well, and it
-/// never changes what reaches the wire: a refused, partial or unsupported
-/// `sendmmsg` falls back to the ordinary per-datagram path below, which also
-/// supplies the waiting when the socket buffer is full.
+/// There is deliberately no syscall-level batching here any more:
+/// coalescing already happened where it pays twice — HYDRA packs whole
+/// TUN bursts into single datagrams *before* WireGuard encryption, so
+/// one syscall per datagram is no longer the bottleneck the old batched
+/// path existed to remove, and per-datagram sends keep the Titanium
+/// pacing wait attached to exactly the packet it delayed. Control
+/// packets bypass the pacer (see `is_control_packet`).
 async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) {
-    let mut batch: Vec<NetworkPacket> = Vec::with_capacity(MAX_SEND_BATCH);
-
     for packet in packets {
         if is_control_packet(&sockets.amnezia, &packet.bytes) {
-            flush_batch(sockets, &mut batch).await;
             if let Some(socket) = sockets.for_address(packet.endpoint) {
                 send_single(&socket, &packet, &sockets.titanium).await;
             }
@@ -1092,79 +1222,16 @@ async fn send_network_packets(sockets: &SocketSet, packets: Vec<NetworkPacket>) 
             .titanium
             .reserve(packet.endpoint, packet.bytes.len(), Instant::now());
         if !delay.is_zero() {
-            // The schedule is now in the future: everything accumulated so far
-            // belongs to the quantum that just ended, so it leaves before the
-            // wait - otherwise the pacer would serialize itself again.
-            flush_batch(sockets, &mut batch).await;
             tokio::time::sleep(delay).await;
         }
-
-        // One `sendmmsg` call addresses one family at a time.
-        if batch.len() == MAX_SEND_BATCH
-            || batch
-                .last()
-                .is_some_and(|queued| queued.endpoint.is_ipv4() != packet.endpoint.is_ipv4())
-        {
-            flush_batch(sockets, &mut batch).await;
-        }
-        batch.push(packet);
-    }
-
-    flush_batch(sockets, &mut batch).await;
-}
-
-/// Deliver one accumulated batch, grouped by address family.
-///
-/// The grouping is a stable sort in place, so it allocates nothing and the
-/// per-family datagram order is preserved. A batch is one engine wake-up's
-/// worth of datagrams, so ordering the two families against each other carries
-/// no meaning (they are different sockets and, normally, different peers).
-async fn flush_batch(sockets: &SocketSet, batch: &mut Vec<NetworkPacket>) {
-    if batch.is_empty() {
-        return;
-    }
-    let mut queued = std::mem::take(batch);
-    queued.sort_by_key(|packet| packet.endpoint.is_ipv6());
-    let split = queued.partition_point(|packet| packet.endpoint.is_ipv4());
-
-    for group in [&queued[..split], &queued[split..]] {
-        let Some(first) = group.first() else {
-            continue;
-        };
-        let Some(socket) = sockets.for_address(first.endpoint) else {
-            continue;
-        };
-
-        let mut batched = 0usize;
-        if group.len() > 1 {
-            match send_batch(&socket, group) {
-                Ok(sent) => batched = sent.min(group.len()),
-                Err(error) => {
-                    // `Unsupported` means this platform has no batching and
-                    // `WouldBlock` means the fallback below is about to wait;
-                    // neither is worth a log line.
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::Unsupported | io::ErrorKind::WouldBlock
-                    ) {
-                        eprintln!("[awg-rust] batched UDP send failed: {error}");
-                    }
-                }
-            }
-        }
-
-        let now = Instant::now();
-        for packet in &group[..batched] {
-            sockets.titanium.on_send(packet.endpoint, now);
-        }
-        for packet in &group[batched..] {
-            send_single(&socket, packet, &sockets.titanium).await;
+        if let Some(socket) = sockets.for_address(packet.endpoint) {
+            send_single(&socket, &packet, &sockets.titanium).await;
         }
     }
 }
 
-/// Send one datagram through the ordinary per-datagram path, waiting for the
-/// socket when necessary.
+/// Send one datagram through the ordinary per-datagram path, waiting for
+/// the socket when necessary.
 async fn send_single(socket: &UdpSocket, packet: &NetworkPacket, titanium: &TitaniumPacer) {
     match socket.send_to(&packet.bytes, packet.endpoint).await {
         Ok(written) if written == packet.bytes.len() => {
@@ -1179,73 +1246,6 @@ async fn send_single(socket: &UdpSocket, packet: &NetworkPacket, titanium: &Tita
             titanium.on_send_error(packet.endpoint);
         }
     }
-}
-
-/// Hand a whole batch to one `sendmmsg` syscall and report how many leading
-/// datagrams the kernel accepted.
-///
-/// Platforms without `sendmmsg` report `Unsupported`, so the caller's
-/// per-datagram fallback is the only path there.
-#[cfg(any(target_os = "android", target_os = "linux"))]
-fn send_batch(socket: &UdpSocket, packets: &[NetworkPacket]) -> io::Result<usize> {
-    let count = packets.len().min(MAX_SEND_BATCH);
-    if count == 0 {
-        return Ok(0);
-    }
-
-    // `SockAddr` owns the kernel-format address, so no sockaddr is built by
-    // hand here. The vectors are fully built before any pointer into them is
-    // stored, and neither is reallocated afterwards.
-    let addresses: Vec<SockAddr> = packets
-        .iter()
-        .take(count)
-        .map(|packet| SockAddr::from(packet.endpoint))
-        .collect();
-    let mut vectors: Vec<libc::iovec> = Vec::with_capacity(count);
-    for packet in packets.iter().take(count) {
-        let bytes: &[u8] = &packet.bytes;
-        vectors.push(libc::iovec {
-            iov_base: bytes.as_ptr() as *mut libc::c_void,
-            iov_len: bytes.len(),
-        });
-    }
-    // SAFETY: `mmsghdr` is a plain C struct; an all-zero value whose pointers
-    // and lengths are filled in below is a valid initial state.
-    let mut messages: Vec<libc::mmsghdr> = std::iter::repeat_with(|| unsafe { std::mem::zeroed() })
-        .take(count)
-        .collect();
-    for (index, message) in messages.iter_mut().enumerate() {
-        message.msg_hdr.msg_name = addresses[index].as_ptr() as *mut libc::c_void;
-        message.msg_hdr.msg_namelen = addresses[index].len();
-        message.msg_hdr.msg_iov = &mut vectors[index] as *mut libc::iovec;
-        message.msg_hdr.msg_iovlen = 1;
-    }
-
-    // The raw syscall is used rather than a libc wrapper: `libc::sendmmsg` is
-    // not declared for every Android/target combination this crate builds for,
-    // while `SYS_sendmmsg` has existed on every kernel the engine runs on.
-    //
-    // SAFETY: the descriptor is owned by `socket` for the duration of the
-    // call, `messages` holds `count` initialised entries, and every message
-    // points at a live address and a live buffer owned by `packets`.
-    let sent = unsafe {
-        libc::syscall(
-            libc::SYS_sendmmsg,
-            socket.as_raw_fd(),
-            messages.as_mut_ptr(),
-            count as libc::c_uint,
-            0 as libc::c_int,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sent as usize)
-}
-
-#[cfg(not(any(target_os = "android", target_os = "linux")))]
-fn send_batch(_socket: &UdpSocket, _packets: &[NetworkPacket]) -> io::Result<usize> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
 fn engine_registry() -> &'static Mutex<HashMap<i32, Arc<EngineRecord>>> {
@@ -1305,12 +1305,11 @@ fn find(handle: i32) -> Option<Arc<EngineRecord>> {
 mod tests {
     use super::*;
 
-    /// The batched send path must deliver every datagram, in order, to the
-    /// address each message names - including several distinct peers in one
-    /// call.
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    /// The per-datagram send path must deliver every packet, in order, to
+    /// the address it names — including several distinct peers in one call.
+    /// (Coalescing is HYDRA's job now; the socket path sends one by one.)
     #[test]
-    fn send_batch_delivers_every_datagram_to_its_own_endpoint() {
+    fn send_network_packets_delivers_every_datagram_to_its_endpoint() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1319,6 +1318,14 @@ mod tests {
             let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sockets = SocketSet {
+                v4: Arc::new(sender),
+                v6: None,
+                amnezia: Amnezia3Config::default(),
+                hydra_enabled: false,
+                titanium: Arc::new(TitaniumPacer::new()),
+                pacing_feed: Arc::new(PacingFeed::new()),
+            };
             let first_endpoint = first.local_addr().unwrap();
             let second_endpoint = second.local_addr().unwrap();
 
@@ -1340,29 +1347,24 @@ mod tests {
                     endpoint: second_endpoint,
                 },
             ];
-
-            // A whole batch leaves through one sendmmsg call.
-            assert_eq!(send_batch(&sender, &packets).unwrap(), packets.len());
+            send_network_packets(&sockets, packets).await;
 
             let mut buffer = [0u8; 64];
             for expected in [b"one".as_slice(), b"three".as_slice()] {
                 let (read, source) = first.recv_from(&mut buffer).await.unwrap();
-                assert_eq!(source, sender.local_addr().unwrap());
+                assert_eq!(source, sockets.v4.local_addr().unwrap());
                 assert_eq!(&buffer[..read], expected);
             }
             for expected in [b"two".as_slice(), b"four".as_slice()] {
                 let (read, source) = second.recv_from(&mut buffer).await.unwrap();
-                assert_eq!(source, sender.local_addr().unwrap());
+                assert_eq!(source, sockets.v4.local_addr().unwrap());
                 assert_eq!(&buffer[..read], expected);
             }
         });
     }
 
-    /// Whatever the batch path does, the per-datagram fallback has to remain
-    /// available: the adapter is expected to use it for every single-datagram
-    /// batch, and for anything a `sendmmsg` call leaves unsent.
     #[test]
-    fn the_per_datagram_fallback_still_delivers() {
+    fn send_single_delivers_datagram() {
         let runtime = RuntimeBuilder::new_current_thread()
             .enable_all()
             .build()
@@ -1377,14 +1379,153 @@ mod tests {
             };
             let titanium = TitaniumPacer::new();
 
-            // The adapter sends a one-datagram batch through the ordinary
-            // path, which is where the pacing wait lives.
             send_single(&sender, &packet, &titanium).await;
 
             let mut buffer = [0u8; 16];
             let (read, _) = receiver.recv_from(&mut buffer).await.unwrap();
             assert_eq!(&buffer[..read], b"solo");
         });
+    }
+
+    /// End to end: two engine states (client + responder) handshake, then a
+    /// TUN packet pushed through WPACK + HYDRA on one side must come back
+    /// out of `decapsulate_packet` on the other side byte-for-byte, in both
+    /// directions. This exercises the awgtun IPv4-shim acceptance of HYDRA
+    /// datagrams, the demultiplexer, WPACK decoding and the post-decode
+    /// AllowedIPs check together.
+    #[test]
+    fn hydra_wpack_stack_roundtrips_ip_packets_between_engine_peers() {
+        use crate::wpack::internet_checksum;
+
+        fn udp_ip(
+            src: [u8; 4],
+            dst: [u8; 4],
+            sport: u16,
+            dport: u16,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let mut packet = vec![0u8; 28 + payload.len()];
+            packet[0] = 0x45;
+            packet[2..4].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+            packet[8] = 64;
+            packet[9] = 17;
+            packet[12..16].copy_from_slice(&src);
+            packet[16..20].copy_from_slice(&dst);
+            packet[20..22].copy_from_slice(&sport.to_be_bytes());
+            packet[22..24].copy_from_slice(&dport.to_be_bytes());
+            packet[24..26].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+            packet[28..].copy_from_slice(payload);
+            let checksum = internet_checksum(&packet[..20]);
+            packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+            let mut pseudo = Vec::new();
+            pseudo.extend_from_slice(&src);
+            pseudo.extend_from_slice(&dst);
+            pseudo.extend_from_slice(&[0, 17]);
+            pseudo.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+            pseudo.extend_from_slice(&packet[20..]);
+            let checksum = internet_checksum(&pseudo);
+            packet[26..28].copy_from_slice(&checksum.to_be_bytes());
+            packet
+        }
+
+        fn make_state(
+            local_private: StaticSecret,
+            peer_public: PublicKey,
+            local_index: u32,
+            endpoint: SocketAddr,
+            allowed: &str,
+        ) -> Arc<Mutex<EngineState>> {
+            let local_public = PublicKey::from(&local_private);
+            let local_private_key = local_private.clone();
+            let rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
+            let tunnel = Tunn::new_with_amnezia3(
+                local_private,
+                peer_public,
+                None,
+                None,
+                local_index,
+                Some(Arc::clone(&rate_limiter)),
+                Amnezia3Config::default(),
+            )
+            .unwrap();
+            let prefix = IpPrefix::parse(allowed).unwrap();
+            Arc::new(Mutex::new(EngineState {
+                hydra_enabled: true,
+                wpack_enabled: true,
+                peers: vec![PeerRuntime {
+                    public_key: *peer_public.as_bytes(),
+                    endpoint: Some(endpoint),
+                    allowed_ips: vec![prefix],
+                    amnezia: Amnezia3Config::default(),
+                    tunnel,
+                    hydra: HydraEndpoint::new(0x1000 + local_index, 1200, true),
+                    wpack_tx: WpackEncoder::new(),
+                    wpack_rx: WpackDecoder::new(),
+                }],
+                routes: vec![Route {
+                    peer_index: 0,
+                    prefix,
+                }],
+                peer_index_by_key: HashMap::from([(*peer_public.as_bytes(), 0)]),
+                peer_index_by_tunnel_index: HashMap::from([(local_index, 0)]),
+                local_private_key,
+                local_public_key: local_public,
+                amnezia: Amnezia3Config::default(),
+                rate_limiter,
+            }))
+        }
+
+        let a_private = StaticSecret::random();
+        let a_public = PublicKey::from(&a_private);
+        let b_private = StaticSecret::random();
+        let b_public = PublicKey::from(&b_private);
+        let endpoint_a: SocketAddr = "192.0.2.1:51820".parse().unwrap();
+        let endpoint_b: SocketAddr = "192.0.2.2:51820".parse().unwrap();
+        let state_a = make_state(a_private.clone(), b_public, 7, endpoint_b, "10.0.0.0/8");
+        let state_b = make_state(b_private, a_public, 9, endpoint_a, "10.0.0.0/8");
+
+        let mut out_a = vec![0u8; MAX_PACKET_SIZE];
+        let mut out_b = vec![0u8; MAX_PACKET_SIZE];
+
+        // Handshake: A initiates, B responds, A consumes the response.
+        let initiation = {
+            let mut state = state_a.lock();
+            match state.peers[0]
+                .tunnel
+                .format_handshake_initiation(&mut out_a, false)
+            {
+                TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+                other => panic!("expected handshake initiation, got {other:?}"),
+            }
+        };
+        let response_actions = decapsulate_packet(&state_b, endpoint_a, &initiation, &mut out_b);
+        assert_eq!(response_actions.network.len(), 1, "B must answer the handshake");
+        let response = response_actions.network[0].bytes.clone();
+        let _ = decapsulate_packet(&state_a, endpoint_b, &response, &mut out_a);
+
+        // A -> B over HYDRA+WPACK.
+        let ip_ab = udp_ip([10, 0, 0, 2], [10, 0, 0, 1], 51_000, 443, b"hello b packet........");
+        push_hydra_packet(&state_a, &ip_ab);
+        let packets = drain_hydra_packets(&state_a, &mut out_a);
+        assert!(!packets.is_empty(), "A must emit transport datagrams");
+        let mut tunnel_bytes = Vec::new();
+        for packet in &packets {
+            let actions = decapsulate_packet(&state_b, endpoint_a, &packet.bytes, &mut out_b);
+            tunnel_bytes.extend(actions.tunnel);
+        }
+        assert_eq!(tunnel_bytes, vec![Bytes::from(ip_ab)]);
+
+        // B -> A over the same stack (independent stream/table direction).
+        let ip_ba = udp_ip([10, 0, 0, 1], [10, 0, 0, 2], 443, 51_000, b"hello a packet, too.");
+        push_hydra_packet(&state_b, &ip_ba);
+        let packets = drain_hydra_packets(&state_b, &mut out_b);
+        assert!(!packets.is_empty(), "B must emit transport datagrams");
+        let mut tunnel_bytes = Vec::new();
+        for packet in &packets {
+            let actions = decapsulate_packet(&state_a, endpoint_b, &packet.bytes, &mut out_a);
+            tunnel_bytes.extend(actions.tunnel);
+        }
+        assert_eq!(tunnel_bytes, vec![Bytes::from(ip_ba)]);
     }
 
     #[test]
@@ -1575,10 +1716,15 @@ mod tests {
             allowed_ips: Vec::new(),
             amnezia: config.clone(),
             tunnel: client,
+            hydra: HydraEndpoint::new(0x7777, 1200, false),
+            wpack_tx: WpackEncoder::new(),
+            wpack_rx: WpackDecoder::new(),
         };
         let mut peer_index_by_key = HashMap::new();
         peer_index_by_key.insert(*peer_public.as_bytes(), 0);
         let state = Arc::new(Mutex::new(EngineState {
+            hydra_enabled: false,
+            wpack_enabled: false,
             peers: vec![peer],
             routes: Vec::new(),
             peer_index_by_key,
