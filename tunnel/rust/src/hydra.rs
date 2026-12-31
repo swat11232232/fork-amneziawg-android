@@ -723,19 +723,14 @@ impl HydraConnection {
                 // the header, hence one recomputation always suffices and
                 // the loop still terminates via the chunk == 0 exit.
                 let mut chunk = queued_len.min(remaining as u64);
-                let mut header_len = 0usize;
-                let mut fin_included = false;
-                loop {
-                    fin_included = fin_candidate && chunk == queued_len;
-                    header_len = stream_frame_header_len(stream_id, front_offset, chunk);
-                    if header_len + chunk as usize <= remaining {
-                        break;
+                let (header_len, fin_included) = loop {
+                    let fin = fin_candidate && chunk == queued_len;
+                    let header = stream_frame_header_len(stream_id, front_offset, chunk);
+                    if header + chunk as usize <= remaining || chunk == 0 {
+                        break (header, fin);
                     }
-                    if chunk == 0 {
-                        break;
-                    }
-                    chunk = (remaining - header_len.min(remaining)) as u64;
-                }
+                    chunk = (remaining - header.min(remaining)) as u64;
+                };
                 if header_len + chunk as usize > remaining {
                     continue;
                 }
