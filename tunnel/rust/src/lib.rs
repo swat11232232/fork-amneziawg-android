@@ -2,6 +2,12 @@
 
 mod config;
 mod engine;
+// HYDRA is a self-contained multiplexing layer that is not on the AWG wire
+// path yet: stock AmneziaWG peers expect raw AWG datagrams, so HYDRA
+// framing may only be inserted once a peer negotiates it (see the module
+// docs). Until then it is exercised by its unit tests.
+#[allow(dead_code)]
+mod hydra;
 mod jni;
 mod key;
 mod pacing;

@@ -718,6 +718,10 @@ async fn write_tun_packet(
     }
 }
 
+// HYDRA (`crate::hydra`) stream framing would be inserted around the
+// encapsulated datagram produced here, and removed around the packet fed
+// to `decapsulate_packet`, but only for a peer that negotiates HYDRA:
+// stock AmneziaWG peers expect raw AWG datagrams on this path.
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
     let Some(destination) = Tunn::dst_address(packet) else {
         return Vec::new();
