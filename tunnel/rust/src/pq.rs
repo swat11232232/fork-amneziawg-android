@@ -224,8 +224,11 @@ impl PqDecapsulationKey {
     /// provisioning format should store.
     pub(crate) fn generate() -> Result<Self, PqError> {
         let mut seed = Zeroizing::new([0u8; MLKEM768_SEED_LEN]);
-        getrandom::fill(&mut seed).map_err(|_| PqError::RandomSource)?;
-        Self::from_seed(&seed)
+        // Slice borrow, not `&mut seed`: the compiler will not chain `Zeroizing`'s
+        // deref with the unsize coercion here, and the OS random source wants a
+        // `&mut [u8]`.
+        getrandom::fill(&mut seed[..]).map_err(|_| PqError::RandomSource)?;
+        Self::from_seed(&seed[..])
     }
 
     /// The secret seed. Callers should treat the returned slice as key material.
@@ -381,7 +384,7 @@ pub(crate) fn provision_psk(
     let local_public = derive_public_key(*local_private);
     let preshared_key = derive_psk(&HybridPsk {
         kem_shared_secret: &kem_shared,
-        classical_shared_secret: &classical_shared_secret(*local_private, *peer_public),
+        classical_shared_secret: &classical_shared_secret(local_private, peer_public),
         encapsulation_key: key.bytes(),
         ciphertext: &ciphertext,
         first_static_public: &local_public,
@@ -409,7 +412,7 @@ pub(crate) fn recover_psk(
     let local_public = derive_public_key(*local_private);
     Ok(derive_psk(&HybridPsk {
         kem_shared_secret: &kem_shared,
-        classical_shared_secret: &classical_shared_secret(*local_private, *peer_public),
+        classical_shared_secret: &classical_shared_secret(local_private, peer_public),
         // Bound the key as the receiver derives it, not as it was transmitted:
         // a ciphertext made against a different key cannot produce this PSK.
         encapsulation_key: &encapsulation_key,
@@ -653,18 +656,18 @@ mod tests {
         // length fails the type check; 0xff bytes encode coefficients outside
         // [0, q-1] and must fail the modulus check.
         assert_eq!(
-            PqEncapsulationKey::from_bytes(&[0u8; 32]),
-            Err(PqError::EncapsulationKeyLength(32))
+            PqEncapsulationKey::from_bytes(&[0u8; 32]).err(),
+            Some(PqError::EncapsulationKeyLength(32))
         );
         assert_eq!(
-            PqEncapsulationKey::from_bytes(&vec![0u8; MLKEM768_ENCAPSULATION_KEY_LEN - 1]),
-            Err(PqError::EncapsulationKeyLength(
+            PqEncapsulationKey::from_bytes(&vec![0u8; MLKEM768_ENCAPSULATION_KEY_LEN - 1]).err(),
+            Some(PqError::EncapsulationKeyLength(
                 MLKEM768_ENCAPSULATION_KEY_LEN - 1
             ))
         );
         assert_eq!(
-            PqEncapsulationKey::from_bytes(&vec![0xffu8; MLKEM768_ENCAPSULATION_KEY_LEN]),
-            Err(PqError::InvalidEncapsulationKey)
+            PqEncapsulationKey::from_bytes(&vec![0xffu8; MLKEM768_ENCAPSULATION_KEY_LEN]).err(),
+            Some(PqError::InvalidEncapsulationKey)
         );
         let key = PqDecapsulationKey::generate().unwrap();
         assert!(PqEncapsulationKey::from_bytes(&key.encapsulation_key_bytes()).is_ok());

@@ -128,12 +128,22 @@ jobs:
           if not log_path.exists():
               raise SystemExit(0)
           lines = log_path.read_text(errors="replace").splitlines()
+          # `--message-format short` puts the location first, so a diagnostic
+          # looks like "src/pq.rs:227:25: error[E0308]: mismatched types: ...".
           pattern = re.compile(
-              r"^error(\[\w+\])?:|^test .* FAILED$|^---- .* stdout ----$"
+              r"^(\S+\.rs:\d+:\d+: )?error(\[E\w+\])?:"
+              r"|^(\S+\.rs:\d+:\d+: )?warning(\[\w+\])?:"
+              r"|^test .* FAILED$|^---- .* stdout ----$"
               r"|^thread .* panicked|^assertion .* failed|^\s+left:|^\s+right:"
               r"|^failures:|^caused by:"
           )
-          found = [line.strip() for line in lines if pattern.search(line)] or lines[-40:]
+          found = []
+          for line in lines:
+              stripped = line.strip()
+              if pattern.search(stripped) and stripped not in found:
+                  found.append(stripped)
+          if not found:
+              found = [line.strip() for line in lines[-40:]]
           for line in found[:40]:
               message = line.replace("%", "%25").replace("\r", "%0D")
               print(f"::error title=ML-KEM-768 test::{message}")

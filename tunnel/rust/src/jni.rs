@@ -101,7 +101,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_pqEncapsulationKey<'local
     _class: JClass<'local>,
     seed: JByteArray<'local>,
 ) -> jbyteArray {
-    let Some(seed) = read_fixed_key(
+    let Some(mut seed) = read_fixed_key(
         &mut env,
         &seed,
         pq::MLKEM768_SEED_LEN,
@@ -142,7 +142,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_pqProvisionPsk<'local>(
     peer_public_key: JByteArray<'local>,
     context: JString<'local>,
 ) -> jbyteArray {
-    let Some(encapsulation_key) = read_fixed_key(
+    let Some(mut encapsulation_key) = read_fixed_key(
         &mut env,
         &encapsulation_key,
         pq::MLKEM768_ENCAPSULATION_KEY_LEN,
@@ -194,7 +194,7 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_pqRecoverPsk<'local>(
     peer_public_key: JByteArray<'local>,
     context: JString<'local>,
 ) -> jbyteArray {
-    let Some(seed) = read_fixed_key(&mut env, &seed, pq::MLKEM768_SEED_LEN, "ML-KEM-768 seed")
+    let Some(mut seed) = read_fixed_key(&mut env, &seed, pq::MLKEM768_SEED_LEN, "ML-KEM-768 seed")
     else {
         return ptr::null_mut();
     };
