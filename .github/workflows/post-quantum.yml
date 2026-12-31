@@ -2,25 +2,26 @@ name: Post-quantum key establishment (ML-KEM-768)
 
 # Everything that has to stay true for `tunnel/rust/src/pq.rs`:
 #
-#   vectors      - the vendored FIPS 203 test vectors are still consistent with an
-#                  independent implementation (PyPI `mlkem`), so the Rust tests
-#                  cannot drift into asserting whatever the code happens to emit.
-#   knowledge    - the engine's own known-answer tests: NIST ACVP KeyGen and
-#                  encapsulation, cross-implementation decapsulation, FIPS 203
-#                  implicit rejection, the hybrid derivation, and the awgtun
-#                  handshake tests that prove the derived key really reaches the
-#                  session keys.
-#   android-abis - the new dependency has to compile for every ABI the APK ships,
-#                  including the NEON path ml-kem takes on aarch64.
-#   android-binding - `PostQuantum.java` against the real host `libawg_rust.so`,
-#                  which is the only cheap way to catch a JNI name mismatch before
-#                  it becomes a crash on a phone.
+#   vectors         - the vendored FIPS 203 test vectors are still consistent with an
+#                     independent implementation (PyPI `mlkem`), so the Rust tests
+#                     cannot drift into asserting whatever the code happens to emit.
+#   knowledge       - the engine's own known-answer tests: NIST ACVP KeyGen and
+#                     encapsulation, cross-implementation decapsulation, FIPS 203
+#                     implicit rejection, the hybrid derivation, and the awgtun
+#                     handshake tests that prove the derived key reaches the session
+#                     keys.
+#   android-binding - `PostQuantum.java` against the real host `libawg_rust.so`, the
+#                     cheap way to catch a JNI name mismatch before it is a crash on a
+#                     phone.
+#   android-abis    - the new dependency has to compile for every ABI the APK ships,
+#                     including the NEON path ml-kem takes on aarch64 and the
+#                     runtime-detected AVX2 path on x86-64.
 #
-# `cargo fmt --check` and `cargo clippy` for this module run in the `lints` job of
-# rust-crates.yml, which already covers `tunnel/rust/**`.
-#
-# The weekly schedule is deliberate: a patch release of a crypto dependency should
+# `cargo clippy` and the engine's whole `--lib` suite already run in rust-crates.yml,
+# which triggers on `tunnel/rust/src/**`; this workflow adds the post-quantum-specific
+# gates and a weekly re-check, because a patch release of a crypto dependency should
 # not be able to break these silently between pushes.
+
 on:
   push:
     paths:
@@ -32,6 +33,7 @@ on:
       - "tunnel/src/main/java/org/amnezia/awg/RustNative.java"
       - "tunnel/src/main/java/org/amnezia/awg/crypto/PostQuantum.java"
       - "tunnel/src/test/java/org/amnezia/awg/crypto/PostQuantumTest.java"
+      - ".github/actions/cargo-diagnostics/**"
       - ".github/workflows/post-quantum.yml"
   pull_request:
     paths:
@@ -43,6 +45,7 @@ on:
       - "tunnel/src/main/java/org/amnezia/awg/RustNative.java"
       - "tunnel/src/main/java/org/amnezia/awg/crypto/PostQuantum.java"
       - "tunnel/src/test/java/org/amnezia/awg/crypto/PostQuantumTest.java"
+      - ".github/actions/cargo-diagnostics/**"
       - ".github/workflows/post-quantum.yml"
   schedule:
     - cron: "17 4 * * 1"
@@ -73,10 +76,11 @@ jobs:
         run: python3 -m pip install -r tunnel/rust/tests/vectors/requirements.txt
 
       - name: Verify the vendored vectors
-        # Re-derives every decapsulation, implicit-rejection and hybrid pre-shared
-        # key in the fixture with PyPI `mlkem`, and self-tests the script's X25519
-        # against known answers. A fixture that no longer matches a second
-        # implementation must fail here, before the Rust assertions are trusted.
+        # Re-derives every decapsulation, implicit-rejection and hybrid pre-shared key
+        # in the fixture with a different ML-KEM implementation, and self-tests the
+        # script's pure-Python X25519 against RFC 7748 known answers. A fixture that no
+        # longer matches an outside implementation must fail here, before the Rust
+        # assertions that consume it are trusted.
         run: python3 tunnel/rust/tests/vectors/generate_vectors.py --check
 
   knowledge:
@@ -102,8 +106,8 @@ jobs:
             -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pq-test.log"
 
       # A module filter that matches nothing exits 0 with "0 passed", which would
-      # otherwise look like a green run. The suite has 12 tests; anything less than
-      # that means a rename dropped coverage.
+      # otherwise look like a green run. `pq::tests` holds 12 tests; anything less means
+      # a rename quietly dropped coverage.
       - name: Require the suite to have actually run
         shell: bash
         run: |
@@ -116,46 +120,12 @@ jobs:
           fi
 
       - name: Report diagnostics
-        if: failure()
-        shell: bash
-        run: |
-          python3 - "$RUNNER_TEMP/pq-test.log" <<'PY'
-          import pathlib
-          import re
-          import sys
+        if: always()
+        uses: ./.github/actions/cargo-diagnostics
+        with:
+          log: ${{ runner.temp }}/pq-test.log
+          title: PQ known-answer
 
-          log_path = pathlib.Path(sys.argv[1])
-          if not log_path.exists():
-              raise SystemExit(0)
-          lines = log_path.read_text(errors="replace").splitlines()
-          # `--message-format short` puts the location first, so a diagnostic
-          # looks like "src/pq.rs:227:25: error[E0308]: mismatched types: ...".
-          pattern = re.compile(
-              r"^(\S+\.rs:\d+:\d+: )?error(\[E\w+\])?:"
-              r"|^(\S+\.rs:\d+:\d+: )?warning(\[\w+\])?:"
-              r"|^test .* FAILED$|^---- .* stdout ----$"
-              r"|^thread .* panicked|^assertion .* failed|^\s+left:|^\s+right:"
-              r"|^failures:|^caused by:"
-          )
-          found = []
-          for line in lines:
-              stripped = line.strip()
-              if pattern.search(stripped) and stripped not in found:
-                  found.append(stripped)
-          if not found:
-              found = [line.strip() for line in lines[-40:]]
-          for line in found[:40]:
-              message = line.replace("%", "%25").replace("\r", "%0D")
-              print(f"::error title=ML-KEM-768 test::{message}")
-          PY
-
-  # The Java binding is pure JNI plumbing, but the plumbing is exactly where a
-  # post-quantum feature fails silently: `RegisterNative`-style name mismatches only
-  # blow up at load time on a device. `tunnel/build.gradle.kts` builds the host
-  # `libawg_rust.so` (`buildRustHostForTests`) and puts it on `java.library.path` for
-  # the `Test` tasks, so this runs the real library and the real symbol names.
-  # Filtered to PostQuantumTest: the module's other JVM tests are not part of this
-  # feature and are covered by the Android build workflow.
   android-binding:
     name: "JNI binding (JVM tests against the host library)"
     runs-on: ubuntu-latest
@@ -194,6 +164,10 @@ jobs:
         with:
           workspaces: tunnel/rust
 
+      # `tunnel/build.gradle.kts` builds the host `libawg_rust.so`
+      # (`buildRustHostForTests`) and puts it on `java.library.path` for every `Test`
+      # task, so this exercises the real native symbols. Filtered to PostQuantumTest:
+      # the module's other JVM tests belong to the Android build workflow.
       - name: Run the post-quantum JVM tests
         shell: bash
         run: |
@@ -203,28 +177,12 @@ jobs:
             :tunnel:testDebugUnitTest --tests "org.amnezia.awg.crypto.PostQuantumTest" 2>&1 \
             | tee "$RUNNER_TEMP/pq-jvm.log"
 
-      - name: Report JVM test diagnostics
-        if: failure()
-        shell: bash
-        run: |
-          python3 - "$RUNNER_TEMP/pq-jvm.log" <<'PYEOF'
-          import pathlib
-          import re
-          import sys
-
-          log_path = pathlib.Path(sys.argv[1])
-          if not log_path.exists():
-              raise SystemExit(0)
-          lines = log_path.read_text(errors="replace").splitlines()
-          pattern = re.compile(
-              r"PostQuantumTest|UnsatisfiedLinkError|NoSuchMethodError"
-              r"|^> Task .*FAILED|^.*FAILED$|^e: |^error:|Caused by:|^Expected|^Actual|AssertionFailed"
-          )
-          found = [line.strip() for line in lines if pattern.search(line)] or lines[-40:]
-          for line in found[-30:]:
-              message = line.replace("%", "%25").replace("\r", "%0D")
-              print(f"::error title=PQ JVM test::{message}")
-          PYEOF
+      - name: Report diagnostics
+        if: always()
+        uses: ./.github/actions/cargo-diagnostics
+        with:
+          log: ${{ runner.temp }}/pq-jvm.log
+          title: PQ JVM binding
 
   android-abis:
     name: "Cross-check the shipped Android ABIs"
@@ -241,7 +199,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
-      # `jni` resolves its constants through jni-sys; a JDK on the path keeps the
+      # `jni` resolves its constants through jni-sys; a JDK on the path keeps this
       # check identical to what Gradle's cargo-ndk invocation sees.
       - name: Set up JDK
         uses: actions/setup-java@v6
@@ -261,9 +219,19 @@ jobs:
           key: ${{ matrix.target }}
 
       # `cargo check` is the point: ml-kem switches to NEON on aarch64 and to
-      # runtime-detected AVX2 on x86-64, and those modules are not built at all by
-      # the host test run. Linking stays in the Gradle job.
+      # runtime-detected AVX2 on x86-64, and none of that is compiled by the host test
+      # run. Linking stays in the Gradle job.
       - name: Check ${{ matrix.target }}
+        shell: bash
         run: |
+          set -euo pipefail
           cargo check --release --target ${{ matrix.target }} \
-            --manifest-path tunnel/rust/Cargo.toml
+            --manifest-path tunnel/rust/Cargo.toml 2>&1 \
+            | tee "$RUNNER_TEMP/pq-${{ matrix.target }}.log"
+
+      - name: Report diagnostics
+        if: always()
+        uses: ./.github/actions/cargo-diagnostics
+        with:
+          log: ${{ runner.temp }}/pq-${{ matrix.target }}.log
+          title: PQ ${{ matrix.target }}

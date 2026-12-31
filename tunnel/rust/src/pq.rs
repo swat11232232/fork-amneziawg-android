@@ -139,17 +139,24 @@ pub(crate) enum PqError {
 }
 
 impl PqError {
-    pub(crate) fn message(self) -> &'static str {
+    /// Message for the Java layer. The observed length is included because a
+    /// truncated or padded provisioning blob is the failure mode a caller can
+    /// actually fix, and it is also what keeps the enum payloads read.
+    pub(crate) fn message(self) -> String {
         match self {
-            Self::SeedLength(_) => "ML-KEM-768 seed must be exactly 64 bytes",
-            Self::EncapsulationKeyLength(_) => {
-                "ML-KEM-768 encapsulation key must be exactly 1184 bytes"
-            }
-            Self::CiphertextLength(_) => "ML-KEM-768 ciphertext must be exactly 1088 bytes",
+            Self::SeedLength(length) => format!(
+                "ML-KEM-768 seed must be exactly {MLKEM768_SEED_LEN} bytes, got {length}"
+            ),
+            Self::EncapsulationKeyLength(length) => format!(
+                "ML-KEM-768 encapsulation key must be exactly {MLKEM768_ENCAPSULATION_KEY_LEN} bytes, got {length}"
+            ),
+            Self::CiphertextLength(length) => format!(
+                "ML-KEM-768 ciphertext must be exactly {MLKEM768_CIPHERTEXT_LEN} bytes, got {length}"
+            ),
             Self::InvalidEncapsulationKey => {
-                "ML-KEM-768 encapsulation key failed the FIPS 203 section 7.2 check"
+                "ML-KEM-768 encapsulation key failed the FIPS 203 section 7.2 check".to_string()
             }
-            Self::RandomSource => "system random source is unavailable",
+            Self::RandomSource => "system random source is unavailable".to_string(),
         }
     }
 }
@@ -499,9 +506,45 @@ mod tests {
         psk: String,
     }
 
+    /// NIST ACVP publishes hex in upper case and the Python oracle in lower case,
+    /// so every expected value is normalised once here rather than at each
+    /// comparison. CI proved this matters: the first run failed only because
+    /// `56b4…` did not string-equal `56B4…`.
     fn vectors() -> Vectors {
-        let parsed: Vectors =
+        let mut parsed: Vectors =
             serde_json::from_str(VECTORS_JSON).expect("post-quantum vectors must parse");
+        fn lower(value: &mut String) {
+            *value = value.to_lowercase();
+        }
+        for case in &mut parsed.keygen {
+            for field in [&mut case.d, &mut case.z, &mut case.ek] {
+                lower(field);
+            }
+        }
+        for case in &mut parsed.encap {
+            for field in [&mut case.ek, &mut case.m, &mut case.ct, &mut case.ss] {
+                lower(field);
+            }
+        }
+        for case in &mut parsed.decap {
+            for field in [&mut case.ct, &mut case.ss] {
+                lower(field);
+            }
+        }
+        for case in &mut parsed.rejection {
+            for field in [&mut case.ct, &mut case.kbar] {
+                lower(field);
+            }
+        }
+        for case in &mut parsed.hybrid {
+            for field in [
+                &mut case.encapsulator_static_private,
+                &mut case.receiver_static_private,
+                &mut case.psk,
+            ] {
+                lower(field);
+            }
+        }
         assert_eq!(parsed.schema, "awg-pq-vectors/1");
         assert!(!parsed.keygen.is_empty(), "fixture has no keygen cases");
         assert!(!parsed.encap.is_empty(), "fixture has no encap cases");

@@ -1,0 +1,27 @@
+name: "Cargo diagnostics as annotations"
+description: >
+  Read a captured cargo log and turn compiler errors, compiler warnings and test
+  failures into GitHub check annotations, so a failed job says what failed even
+  after the raw runner log is gone.
+
+inputs:
+  log:
+    description: "Path to the captured build/test log."
+    required: true
+  title:
+    description: "Annotation title prefix."
+    required: false
+    default: "Rust"
+
+runs:
+  using: composite
+  steps:
+    - name: Annotate
+      shell: bash
+      env:
+        DIAG_LOG: ${{ inputs.log }}
+        DIAG_TITLE: ${{ inputs.title }}
+      # Never fails the job: this runs under `if: always()` and a reporting bug must
+      # not be able to turn a green build red.
+      run: |
+        python3 "$GITHUB_ACTION_PATH/annotate.py" "$DIAG_LOG" "$DIAG_TITLE" || true
