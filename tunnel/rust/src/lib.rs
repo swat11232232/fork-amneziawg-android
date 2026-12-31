@@ -5,6 +5,7 @@ mod engine;
 mod jni;
 mod key;
 mod pacing;
+mod pq;
 mod rpc;
 mod session;
 mod titanium;

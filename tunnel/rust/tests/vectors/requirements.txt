@@ -1,0 +1,10 @@
+# Independent ML-KEM-768 implementation used to attest the vendored vectors.
+#
+# `generate_vectors.py --check` re-derives every decapsulation, implicit-rejection
+# and hybrid case in `mlkem768_vectors.json` with this library rather than with the
+# Rust crate the engine actually ships. Two implementations agreeing on the same
+# vectors is the point; pinning the version keeps the check reproducible.
+#
+# This is a test-only dependency. Nothing here is packaged into the APK, and the
+# Rust engine never imports it.
+mlkem==0.2.0

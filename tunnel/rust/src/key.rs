@@ -1,8 +1,12 @@
 use awgtun::x25519::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
-pub(crate) fn generate_private_key() -> Result<[u8; 32], getrandom::Error> {
-    let mut private_key = [0; 32];
+/// Length of an AmneziaWG (Curve25519) private or public key, in bytes. Also the
+/// size of a WireGuard pre-shared key, which is why `pq` reuses it.
+pub(crate) const AWG_KEY_LEN: usize = 32;
+
+pub(crate) fn generate_private_key() -> Result<[u8; AWG_KEY_LEN], getrandom::Error> {
+    let mut private_key = [0; AWG_KEY_LEN];
     getrandom::fill(&mut private_key)?;
     // WireGuard stores the clamped X25519 scalar, rather than raw random bytes.
     private_key[0] &= 248;
@@ -11,7 +15,7 @@ pub(crate) fn generate_private_key() -> Result<[u8; 32], getrandom::Error> {
     Ok(private_key)
 }
 
-pub(crate) fn derive_public_key(mut private_key: [u8; 32]) -> [u8; 32] {
+pub(crate) fn derive_public_key(mut private_key: [u8; AWG_KEY_LEN]) -> [u8; AWG_KEY_LEN] {
     let secret = StaticSecret::from(private_key);
     private_key.zeroize();
     PublicKey::from(&secret).to_bytes()
@@ -21,8 +25,8 @@ pub(crate) fn derive_public_key(mut private_key: [u8; 32]) -> [u8; 32] {
 mod tests {
     use super::*;
 
-    fn decode_hex(input: &str) -> [u8; 32] {
-        let mut output = [0; 32];
+    fn decode_hex(input: &str) -> [u8; AWG_KEY_LEN] {
+        let mut output = [0; AWG_KEY_LEN];
         for (index, byte) in output.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&input[index * 2..index * 2 + 2], 16).unwrap();
         }
@@ -44,10 +48,10 @@ mod tests {
     fn generated_private_keys_are_32_bytes_and_derive_nonzero_public_keys() {
         let private_key = generate_private_key().unwrap();
         let public_key = derive_public_key(private_key);
-        assert_ne!(private_key, [0; 32]);
+        assert_ne!(private_key, [0; AWG_KEY_LEN]);
         assert_eq!(private_key[0] & 7, 0);
         assert_eq!(private_key[31] & 0x80, 0);
         assert_eq!(private_key[31] & 0x40, 0x40);
-        assert_ne!(public_key, [0; 32]);
+        assert_ne!(public_key, [0; AWG_KEY_LEN]);
     }
 }

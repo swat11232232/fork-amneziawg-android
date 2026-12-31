@@ -28,4 +28,30 @@ public final class RustNative {
     public static native boolean awgStart(int handle);
 
     public static native String awgVersion();
+
+    /**
+     * ML-KEM-768 (FIPS 203) key generation: 64 secret bytes, {@code d || z}.
+     * Throws {@link SecurityException} when the system random source is unusable.
+     */
+    public static native byte[] pqGenerateSeed();
+
+    /**
+     * The 1184-byte ML-KEM-768 encapsulation key derived from a 64-byte seed.
+     * Throws {@link IllegalArgumentException} when the seed has the wrong length.
+     */
+    public static native byte[] pqEncapsulationKey(byte[] seed);
+
+    /**
+     * Hybrid ML-KEM-768 + X25519 encapsulation. Returns the 1088-byte ciphertext
+     * followed by the 32-byte pre-shared key; see {@code crypto.PostQuantum}.
+     */
+    public static native byte[] pqProvisionPsk(byte[] encapsulationKey, byte[] localPrivateKey,
+                                               byte[] peerPublicKey, String context);
+
+    /**
+     * Hybrid ML-KEM-768 + X25519 decapsulation: the 32-byte pre-shared key.
+     */
+    public static native byte[] pqRecoverPsk(byte[] seed, byte[] ciphertext,
+                                             byte[] localPrivateKey, byte[] peerPublicKey,
+                                             String context);
 }

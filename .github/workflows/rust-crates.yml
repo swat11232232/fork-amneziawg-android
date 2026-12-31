@@ -5,11 +5,17 @@ on:
     paths:
       - "tunnel/rust/Cargo.toml"
       - "tunnel/rust/src/**"
+      # `src/pq.rs` embeds `tests/vectors/mlkem768_vectors.json` with `include_str!`,
+      # so a fixture change is an engine change.
+      - "tunnel/rust/tests/**"
       - ".github/workflows/rust-crates.yml"
   pull_request:
     paths:
       - "tunnel/rust/Cargo.toml"
       - "tunnel/rust/src/**"
+      # `src/pq.rs` embeds `tests/vectors/mlkem768_vectors.json` with `include_str!`,
+      # so a fixture change is an engine change.
+      - "tunnel/rust/tests/**"
       - ".github/workflows/rust-crates.yml"
   workflow_dispatch:
 

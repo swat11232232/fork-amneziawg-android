@@ -17,3 +17,4 @@ tunnel/rust/target/
 *.jks
 gradlew.bat
 maint/
+__pycache__/
