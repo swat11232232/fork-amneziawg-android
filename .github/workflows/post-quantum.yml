@@ -2,25 +2,24 @@ name: Post-quantum key establishment (ML-KEM-768)
 
 # Everything that has to stay true for `tunnel/rust/src/pq.rs`:
 #
-#   vectors         - the vendored FIPS 203 test vectors are still consistent with an
-#                     independent implementation (PyPI `mlkem`), so the Rust tests
-#                     cannot drift into asserting whatever the code happens to emit.
-#   knowledge       - the engine's own known-answer tests: NIST ACVP KeyGen and
-#                     encapsulation, cross-implementation decapsulation, FIPS 203
-#                     implicit rejection, the hybrid derivation, and the awgtun
-#                     handshake tests that prove the derived key reaches the session
-#                     keys.
-#   jni-symbols     - `RustNative.java` declarations vs the exported `Java_*` symbols
-#   android         - one Gradle invocation for both Android concerns: the JVM tests
-#                     against the real host `libawg_rust.so` (a JNI name mismatch would
-#                     otherwise only show up as an UnsatisfiedLinkError on a device), and
-#                     the pinned cargo-ndk build for all four shipped ABIs, which is what
-#                     compiles ml-kem's aarch64 NEON and x86-64 AVX2 code paths.
+#   vectors     - the vendored FIPS 203 test vectors are still consistent with an
+#                 independent implementation (PyPI `mlkem`), so the Rust tests cannot
+#                 drift into asserting whatever the code happens to emit.
+#   knowledge   - the engine's own known-answer tests: NIST ACVP KeyGen and
+#                 encapsulation, cross-implementation decapsulation, FIPS 203 implicit
+#                 rejection, the hybrid derivation, and the awgtun handshake tests that
+#                 prove the derived key actually reaches the session keys.
+#   jni-symbols - every `native` declaration in RustNative.java resolves to an exported
+#                 `Java_*` symbol, without needing a JVM or the Android SDK.
+#   android     - one Gradle invocation for both Android concerns: the JVM tests against
+#                 the real host `libawg_rust.so`, and the pinned cargo-ndk build for all
+#                 four shipped ABIs, which compiles ml-kem's aarch64 NEON and x86-64
+#                 AVX2 paths that no host test run ever touches.
 #
-# `cargo clippy` and the engine's whole `--lib` suite already run in rust-crates.yml,
-# which triggers on `tunnel/rust/src/**`; this workflow adds the post-quantum-specific
-# gates and a weekly re-check, because a patch release of a crypto dependency should
-# not be able to break these silently between pushes.
+# `cargo clippy` and the whole `--lib` suite already run in rust-crates.yml, which
+# triggers on `tunnel/rust/src/**`; this workflow adds the post-quantum-specific gates
+# and a weekly re-check, because a patch release of a crypto dependency should not be
+# able to break these silently between pushes.
 
 on:
   push:
@@ -34,6 +33,7 @@ on:
       - "tunnel/src/main/java/org/amnezia/awg/crypto/PostQuantum.java"
       - "tunnel/src/test/java/org/amnezia/awg/crypto/PostQuantumTest.java"
       - ".github/actions/cargo-diagnostics/**"
+      - ".github/scripts/check_jni_symbols.py"
       - ".github/workflows/post-quantum.yml"
   pull_request:
     paths:
@@ -46,6 +46,7 @@ on:
       - "tunnel/src/main/java/org/amnezia/awg/crypto/PostQuantum.java"
       - "tunnel/src/test/java/org/amnezia/awg/crypto/PostQuantumTest.java"
       - ".github/actions/cargo-diagnostics/**"
+      - ".github/scripts/check_jni_symbols.py"
       - ".github/workflows/post-quantum.yml"
   schedule:
     - cron: "17 4 * * 1"
@@ -126,14 +127,14 @@ jobs:
           log: ${{ runner.temp }}/pq-test.log
           title: PQ known-answer
 
-  # Fastest possible check of the JNI contract, with no Android SDK and no Gradle:
-  # `RustNative.java` declares 14 native methods, and a declaration that the Rust
-  # library does not export is an UnsatisfiedLinkError on the first use. Names are
-  # compared literally, which is what `#[no_mangle] pub extern "system"` produces for
-  # this class (no overloads, so no argument mangling).
   jni-symbols:
     name: "JNI symbol match (host cdylib)"
     runs-on: ubuntu-latest
+    # The cheapest possible check of the JNI contract, with no Android SDK, no NDK and
+    # no JVM: `RustNative.java` declares 14 native methods, and a declaration the Rust
+    # library does not export is an UnsatisfiedLinkError on the first use. Names are
+    # compared literally, which is what `#[no_mangle] pub extern "system"` produces for
+    # this class (no overloads, so no argument mangling).
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -166,17 +167,9 @@ jobs:
           log: ${{ runner.temp }}/pq-cdylib.log
           title: PQ cdylib
 
-
   android:
-    name: "Android: JNI binding and all shipped ABIs"
+    name: "Android: JVM tests and all shipped ABIs"
     runs-on: ubuntu-latest
-    # One Gradle invocation covers both post-quantum Android concerns. The debug
-    # variant's Rust step is `buildRustAndroid`, i.e. `cargo ndk` for arm64-v8a,
-    # armeabi-v7a, x86 and x86_64: that compiles (and links) ml-kem's aarch64 NEON
-    # and x86-64 AVX2 paths, which no host test run ever touches. The same task then
-    # produces the host `libawg_rust.so` for the JVM tests via
-    # `buildRustHostForTests`, which is what catches a JNI name mismatch in
-    # `PostQuantum.java` before it becomes an UnsatisfiedLinkError on a phone.
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -211,7 +204,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          # Without these targets `cargo ndk` fails inside the Gradle task with
+          # Without these targets the Gradle Rust task fails with
           # "error[E0463]: can't find crate for `core`".
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
@@ -223,76 +216,11 @@ jobs:
         with:
           workspaces: tunnel/rust
 
-      - name: Run the post-quantum JVM tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace --console=plain \
-            :tunnel:testDebugUnitTest --tests "org.amnezia.awg.crypto.PostQuantumTest" 2>&1 \
-            | tee "$RUNNER_TEMP/pq-android.log"
-
-      - name: Report diagnostics
-        if: always()
-        uses: ./.github/actions/cargo-diagnostics
-        with:
-          log: ${{ runner.temp }}/pq-android.log
-          title: PQ android
-    name: "Android: JNI binding and all shipped ABIs"
-    runs-on: ubuntu-latest
-    # One Gradle invocation covers both post-quantum Android concerns. The debug
-    # variant's Rust step is `buildRustAndroid`, i.e. `cargo ndk` for arm64-v8a,
-    # armeabi-v7a, x86 and x86_64: that compiles (and links) ml-kem's aarch64 NEON
-    # and x86-64 AVX2 paths, which no host test run ever touches. The same task then
-    # produces the host `libawg_rust.so` for the JVM tests via
-    # `buildRustHostForTests`, which is what catches a JNI name mismatch in
-    # `PostQuantum.java` before it becomes an UnsatisfiedLinkError on a phone.
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up JDK
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools ndk;26.1.10909125
-
-      - name: Export Android NDK path for Cargo
-        shell: bash
-        # cargo-ndk warns when ANDROID_NDK_HOME and ANDROID_NDK_ROOT disagree, and the
-        # runner image ships a different NDK than the one this project pins: set both to
-        # the pinned version so the Gradle Rust task uses it.
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
-          NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
-          test -d "${NDK_ROOT}" || { echo "Android NDK not found at ${NDK_ROOT}" >&2; exit 1; }
-          echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "$GITHUB_ENV"
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          # Without these targets `cargo ndk` fails inside the Gradle task with
-          # "error[E0463]: can't find crate for `core`".
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: tunnel/rust
-
+      # `:tunnel:testDebugUnitTest` compiles the debug variant, whose Rust step is
+      # `buildRustAndroid` (`cargo ndk` for four ABIs), and `tasks.withType<Test>`
+      # depends on `buildRustHostForTests`, which puts the host `libawg_rust.so` on
+      # `java.library.path`. Filtered to PostQuantumTest: the module's other JVM tests
+      # belong to the Android build workflow.
       - name: Run the post-quantum JVM tests
         shell: bash
         run: |
