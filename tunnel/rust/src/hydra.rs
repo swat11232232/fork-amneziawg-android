@@ -782,7 +782,12 @@ impl HydraConnection {
                     let length = decode_varint(packet, &mut pos)?;
                     let length = usize::try_from(length)
                         .map_err(|_| HydraError::Truncated)?;
-                    if pos + length > packet.len() {
+                    // Compare against the remaining space instead of
+                    // computing pos + length: the length comes from the wire
+                    // and can be up to 2^62 - 1, so the addition could
+                    // overflow (panic in debug, wrap in release) before the
+                    // bounds check ever ran.
+                    if length > packet.len() - pos {
                         return Err(HydraError::Truncated);
                     }
                     let data = &packet[pos..pos + length];
@@ -881,6 +886,29 @@ impl HydraConnection {
         let end = offset
             .checked_add(data.len() as u64)
             .ok_or(HydraError::Protocol("HYDRA stream offset overflow"))?;
+
+        // Discard data for streams whose receiving side already ended (it
+        // must not consume connection flow-control credit below), and
+        // reject data past a received FIN's final size: the FIN is the
+        // sender's promise that no byte exists beyond it, and a second FIN
+        // must agree with the first.
+        {
+            let stream = self
+                .streams
+                .get(&stream_id)
+                .ok_or(HydraError::UnknownStream(stream_id))?;
+            if stream.recv_reset || stream.stop_sent {
+                return Ok(());
+            }
+            if let Some(final_size) = stream.recv_fin_size {
+                if fin && final_size != end {
+                    return Err(HydraError::Protocol("conflicting FIN final sizes"));
+                }
+                if end > final_size {
+                    return Err(HydraError::Protocol("stream data beyond FIN final size"));
+                }
+            }
+        }
 
         // Connection-level accounting uses per-stream high-water marks, so
         // retransmissions and duplicates are only counted once.
@@ -1667,6 +1695,43 @@ mod tests {
         client.write(stream, b"still alive").unwrap();
         pump_both(&mut client, &mut server, 1200);
         assert_eq!(read_all(&mut server, stream).as_slice(), b"still alive");
+    }
+
+    #[test]
+    fn oversized_stream_length_is_truncated_not_an_overflow_panic() {
+        let (mut client, mut server) = pair();
+        // STREAM frame whose declared length is the largest varint value
+        // (2^62 - 1): `pos + length` would overflow before any bounds check.
+        let mut packet = vec![0u8, 0, 0, 0];
+        packet.extend_from_slice(&[0xff; 8]);
+        assert_eq!(
+            server.on_datagram(&packet),
+            Err(HydraError::Truncated)
+        );
+
+        // The connection is still usable afterwards.
+        let stream = client.open_bidi().unwrap();
+        client.write(stream, b"alive").unwrap();
+        pump_both(&mut client, &mut server, 1200);
+        assert_eq!(read_all(&mut server, stream).as_slice(), b"alive");
+    }
+
+    #[test]
+    fn stream_data_beyond_the_fin_final_size_is_rejected() {
+        let (_client, mut server) = pair();
+        let mut first = Vec::new();
+        encode_stream_frame(&mut first, 0, 0, b"abc", true);
+        server.on_datagram(&first).unwrap();
+
+        // Bytes past the FIN's declared final size (3) violate the stream.
+        let mut beyond = Vec::new();
+        encode_stream_frame(&mut beyond, 0, 3, b"defgh", false);
+        assert_eq!(
+            server.on_datagram(&beyond),
+            Err(HydraError::Protocol("stream data beyond FIN final size"))
+        );
+        assert_eq!(read_all(&mut server, 0).as_slice(), b"abc");
+        assert!(server.is_eof(0));
     }
 
     #[test]

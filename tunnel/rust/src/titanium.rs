@@ -458,7 +458,13 @@ impl TitaniumController {
                 // The drain measured the path at its emptiest: adopt its
                 // minimum instead of discarding the estimate and accepting
                 // the next (possibly re-queued) sample as the new minimum.
-                self.min_rtt = self.probe_rtt_min_rtt.take();
+                // If the drain produced no sample at all, keep the previous
+                // minimum: replacing it with `None` would let the next
+                // (possibly queue-inflated) sample become the minimum and
+                // would reset RTT-scaled rounds/BDP to the 100 ms default.
+                if let Some(measured_minimum) = self.probe_rtt_min_rtt.take() {
+                    self.min_rtt = Some(measured_minimum);
+                }
                 self.min_rtt_updated = now;
                 self.last_round = now;
                 self.update_rates();
@@ -1087,6 +1093,24 @@ mod tests {
         controller.tick(entry + PROBE_RTT_DURATION);
         assert_eq!(controller.state, TitaniumState::ProbeBw);
         assert_eq!(controller.min_rtt, Some(Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn probe_rtt_exit_without_a_measurement_keeps_the_previous_min_rtt() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.on_rtt(Duration::from_millis(20), now);
+        let entry = now + MIN_RTT_WINDOW + Duration::from_millis(1);
+        controller.tick(entry);
+        assert_eq!(controller.state, TitaniumState::ProbeRtt);
+
+        // No RTT sample arrives during the drain: the previous minimum must
+        // survive instead of being replaced by `None`, which would let the
+        // next (possibly queued) sample become the minimum and reset
+        // RTT-scaled rounds to the 100 ms default.
+        controller.tick(entry + PROBE_RTT_DURATION);
+        assert_eq!(controller.state, TitaniumState::ProbeBw);
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(20)));
     }
 
     #[test]

@@ -399,7 +399,11 @@ fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocke
         Domain::IPV6
     };
     let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    socket.set_reuse_address(true)?;
+    // Deliberately no SO_REUSEADDR: on Linux it lets a second UDP socket
+    // bind the same addr/port and share (steal) this tunnel's datagrams.
+    // The dual-stack pair below binds distinct families, which needs no
+    // reuse, and the previous engine's sockets are closed before a new
+    // turnOn binds the configured listen port.
     if address.is_ipv6() {
         socket.set_only_v6(v6_only)?;
     }
@@ -1370,6 +1374,16 @@ mod tests {
         let ipv4 = bind_udp_socket("0.0.0.0:0".parse().unwrap(), false).unwrap();
         let listen_port = ipv4.local_addr().unwrap().port();
         assert_ne!(listen_port, 0);
+
+        // Without SO_REUSEADDR a second socket cannot bind the same
+        // addr/port and share this tunnel's datagrams; it fails cleanly.
+        assert!(
+            bind_udp_socket(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
+                false,
+            )
+            .is_err()
+        );
 
         if let Ok(ipv6) = bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true) {
             assert_eq!(ipv6.local_addr().unwrap().port(), listen_port);
