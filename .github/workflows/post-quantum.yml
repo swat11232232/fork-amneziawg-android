@@ -103,8 +103,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # `short` puts `path:line:col` on the same line as each diagnostic, which is
+          # what makes the annotations actionable.
           cargo test --manifest-path tunnel/rust/Cargo.toml --lib pq:: \
-            -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pq-test.log"
+            --message-format short -- --nocapture 2>&1 | tee "$RUNNER_TEMP/pq-test.log"
 
       # A module filter that matches nothing exits 0 with "0 passed", which would
       # otherwise look like a green run. `pq::tests` holds 12 tests; anything less means

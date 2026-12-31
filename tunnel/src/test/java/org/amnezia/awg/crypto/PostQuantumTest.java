@@ -123,21 +123,26 @@ public class PostQuantumTest {
         final Key clientKey = key(0x33);
         final Key serverKey = key(0x44);
         final PostQuantum.KeyPair serverPair = PostQuantum.generateKeyPair();
+        final Key clientPublic = new KeyPair(clientKey).getPublicKey();
+        final Key serverPublic = new KeyPair(serverKey).getPublicKey();
+        // Note the asymmetry, which CI caught the first time this file ran: the
+        // encapsulator passes *its own* private key and the receiver's public key,
+        // the receiver the mirror image. Handing `recoverPresharedKey` the peer's
+        // private key instead of its public key silently changes the X25519 half.
         final PostQuantum.Provisioning provisioning = PostQuantum.provisionPresharedKey(
-                serverPair.getEncapsulationKey(), clientKey,
-                new KeyPair(serverKey).getPublicKey(), null);
+                serverPair.getEncapsulationKey(), clientKey, serverPublic, null);
         final Key nullContext = PostQuantum.recoverPresharedKey(
-                serverPair, provisioning.getCiphertext(), serverKey, clientKey, null);
+                serverPair, provisioning.getCiphertext(), serverKey, clientPublic, null);
         assertArrayEquals(provisioning.getPresharedKey().getBytes(), nullContext.getBytes());
 
         final Key otherContext = PostQuantum.recoverPresharedKey(
-                serverPair, provisioning.getCiphertext(), serverKey, clientKey, "other");
+                serverPair, provisioning.getCiphertext(), serverKey, clientPublic, "other");
         assertNotEquals(provisioning.getPresharedKey(), otherContext);
 
         final byte[] tampered = provisioning.getCiphertext();
         tampered[0] ^= 0x01;
         final Key tamperedKey = PostQuantum.recoverPresharedKey(
-                serverPair, tampered, serverKey, clientKey, null);
+                serverPair, tampered, serverKey, clientPublic, null);
         // ML-KEM's implicit rejection means this is a different key, not an error.
         assertNotEquals(provisioning.getPresharedKey(), tamperedKey);
         assertNotEquals(tamperedKey, otherContext);
