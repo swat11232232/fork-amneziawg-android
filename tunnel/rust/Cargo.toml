@@ -23,6 +23,11 @@ getrandom = "0.4"
 jni = "0.21.1"
 libc = "0.2"
 parking_lot = "0.13"
+# Hardware-accelerated ChaCha20-Poly1305 (NEON on aarch64, AVX2/SSE2 on
+# x86_64 through ring's assembly). awgtun already depends on the same 0.17
+# series for its session/handshake AEAD, so this direct dependency unifies
+# to the one audited implementation instead of adding a second stack.
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha3 = "=0.12.0"
