@@ -25,3 +25,27 @@ fn requested_crates_are_usable_on_the_host() {
     assert!(sliced.net.is_some());
     assert!(sliced.transport.is_some());
 }
+
+#[test]
+fn ring_chacha20_poly1305_round_trips_on_the_host() {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+
+    let key = LessSafeKey::new(
+        UnboundKey::new(&CHACHA20_POLY1305, &[0x42; 32])
+            .expect("ChaCha20-Poly1305 accepts a 32-byte key"),
+    );
+    let nonce = Nonce::assume_unique_for_key([0u8; 12]);
+
+    let mut sealed = b"amneziawg".to_vec();
+    key.seal_in_place_append_tag(nonce, Aad::from(&[] as &[u8]), &mut sealed)
+        .expect("ring should seal the payload");
+    assert_eq!(sealed.len(), b"amneziawg".len() + AEAD_TAG_LEN);
+
+    let opened = key
+        .open_in_place(nonce, Aad::from(&[] as &[u8]), &mut sealed)
+        .expect("ring should open its own ciphertext");
+    assert_eq!(opened, b"amneziawg".as_slice());
+}
+
+/// ring's ChaCha20-Poly1305 tag length.
+const AEAD_TAG_LEN: usize = 16;

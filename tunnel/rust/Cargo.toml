@@ -32,6 +32,10 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
 [dev-dependencies]
+# Same versions awgtun uses for its cookie XChaCha20-Poly1305 path; the
+# crypto module's interop test encrypts/decrypts across the two backends.
+aead = "0.6"
+chacha20poly1305 = "0.11"
 etherparse = "0.21"
 lz4_flex = "0.14"
 rustix = { version = "1", features = ["stdio"] }
