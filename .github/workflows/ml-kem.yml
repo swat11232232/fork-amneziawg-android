@@ -93,14 +93,14 @@ jobs:
 
           lines = log_path.read_text(errors="replace").splitlines()
           pattern = re.compile(
-              r"^error(\\[E\\d+\\])?:"
+              r"(?:^|:\s)error(?:\[E\d+\])?:"
               r"|^error: could not compile"
               r"|^test .* FAILED$"
               r"|^---- .* stdout ----$"
               r"|^thread .* panicked"
               r"|^failures:$"
               r"|^caused by:"
-              r"|^\\s+left:|^\\s+right:"
+              r"|^\s+left:|^\s+right:"
               r"|^assertion .* failed"
           )
           diagnostics = [line.strip() for line in lines if pattern.search(line)]
@@ -112,14 +112,40 @@ jobs:
           PY
 
   # ML-KEM-768 runs inside the Android tunnel library, so it has to check for the
-  # primary 64-bit ABI. `cargo check` needs no NDK linker, and the 16 KiB
-  # page-size flag from tunnel/rust/.cargo/config.toml still applies.
+  # primary 64-bit ABI. `ring` (via awgtun) compiles C for the *target*, so the
+  # job needs the same NDK as the APK build; `cargo check` then needs no APK and
+  # no linking, while the 16 KiB page-size flag from tunnel/rust/.cargo/config.toml
+  # still applies.
   android:
     name: "Android ABI check (aarch64)"
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools ndk;26.1.10909125
+
+      - name: Export Android NDK path for Cargo
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+          NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
+          if [[ ! -d "${NDK_ROOT}" ]]; then
+            echo "Android NDK not found at ${NDK_ROOT}" >&2
+            exit 1
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
+          NDK_BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "CC_aarch64_linux_android=${NDK_BIN}/aarch64-linux-android26-clang"
+            echo "CC_aarch64-linux-android=${NDK_BIN}/aarch64-linux-android26-clang"
+            echo "AR_aarch64_linux_android=${NDK_BIN}/llvm-ar"
+            echo "AR_aarch64-linux-android=${NDK_BIN}/llvm-ar"
+          } >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -134,7 +160,7 @@ jobs:
           set -euo pipefail
           cargo check --manifest-path tunnel/rust/Cargo.toml \
             --target aarch64-linux-android --release \
-            --message-format short 2>&1 | tee "$RUNNER_TEMP/ml-kem-android.log"
+            2>&1 | tee "$RUNNER_TEMP/ml-kem-android.log"
 
       - name: Report Android check diagnostics
         if: failure()
@@ -150,7 +176,7 @@ jobs:
               raise SystemExit(0)
 
           lines = log_path.read_text(errors="replace").splitlines()
-          pattern = re.compile(r": (warning|error)(\\[|:)")
+          pattern = re.compile(r"(?:^|:\s)(?:error(?:\[E\d+\])?|warning(?:\[W\d+\])?):")
           diagnostics = [line.strip() for line in lines if pattern.search(line.strip())]
           if not diagnostics:
               diagnostics = lines[-30:]
