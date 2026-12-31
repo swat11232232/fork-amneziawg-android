@@ -1,3 +1,4 @@
+use crate::ml_kem::{self, PeerMlKem};
 use awgtun::amnezia::{Amnezia3Config, U32Range};
 use awgtun::serialization::KeyBytes;
 use sha3::{Digest, Sha3_256};
@@ -63,6 +64,9 @@ impl IpPrefix {
 pub(crate) struct PeerConfig {
     pub(crate) public_key: [u8; 32],
     pub(crate) preshared_key: Option<Zeroizing<[u8; 32]>>,
+    /// ML-KEM-768 preshared-key establishment for this peer. `None` means the
+    /// peer uses plain AmneziaWG, with no post-quantum secret.
+    pub(crate) ml_kem: Option<PeerMlKem>,
     pub(crate) endpoint: Option<SocketAddr>,
     pub(crate) allowed_ips: Vec<IpPrefix>,
     pub(crate) keepalive: Option<u16>,
@@ -71,6 +75,10 @@ pub(crate) struct PeerConfig {
 
 pub(crate) struct ParsedConfig {
     pub(crate) private_key: [u8; 32],
+    /// This interface's ML-KEM-768 seed, when it acts as the decapsulator for
+    /// one or more peers. `None` means no peer on this interface derives its
+    /// preshared key from ML-KEM-768.
+    pub(crate) ml_kem_seed: Option<Zeroizing<[u8; ml_kem::SEED_SIZE]>>,
     pub(crate) listen_port: u16,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
@@ -136,6 +144,7 @@ fn is_amnezia_key(key: &str) -> bool {
 /// interface and peer records and builds the AllowedIPs routing table.
 pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String> {
     let mut private_key: Option<Zeroizing<[u8; 32]>> = None;
+    let mut ml_kem_seed: Option<Zeroizing<[u8; ml_kem::SEED_SIZE]>> = None;
     let mut listen_port = 0;
     let mut interface_amnezia = Zeroizing::new(String::new());
     let mut peers = Vec::new();
@@ -164,6 +173,7 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
             current_peer = Some(PeerConfig {
                 public_key,
                 preshared_key: None,
+                ml_kem: None,
                 endpoint: None,
                 allowed_ips: Vec::new(),
                 keepalive: None,
@@ -204,6 +214,20 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                         peer.keepalive = None;
                     }
                 }
+                "ml_kem_ciphertext" => {
+                    let ciphertext: [u8; ml_kem::CIPHERTEXT_SIZE] =
+                        ml_kem::decode_base64_array(value).map_err(|error| error.to_string())?;
+                    peer.ml_kem
+                        .get_or_insert_with(PeerMlKem::default)
+                        .ciphertext = Some(ciphertext);
+                }
+                "ml_kem_shared_key" => {
+                    let shared_key: [u8; ml_kem::SHARED_SECRET_SIZE] =
+                        ml_kem::decode_base64_array(value).map_err(|error| error.to_string())?;
+                    peer.ml_kem
+                        .get_or_insert_with(PeerMlKem::default)
+                        .shared_key = Some(shared_key);
+                }
                 "protocol_version" if value == "1" => {}
                 _ => return Err("unsupported peer userspace setting".to_owned()),
             }
@@ -212,6 +236,11 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
 
         match key.as_str() {
             "private_key" => private_key = Some(Zeroizing::new(parse_key(value)?)),
+            "ml_kem_seed" => {
+                let seed: [u8; ml_kem::SEED_SIZE] =
+                    ml_kem::decode_base64_array(value).map_err(|error| error.to_string())?;
+                ml_kem_seed = Some(Zeroizing::new(seed));
+            }
             "listen_port" => {
                 listen_port = value
                     .parse::<u16>()
@@ -244,14 +273,41 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     let private_key = private_key.ok_or_else(|| "missing interface private key".to_owned())?;
     let amnezia = Amnezia3Config::parse(interface_amnezia.as_str())
         .map_err(|_| "invalid AmneziaWG interface settings".to_owned())?;
+    validate_ml_kem_settings(ml_kem_seed.is_some(), &peers)?;
 
     Ok(ParsedConfig {
         private_key: *private_key,
+        ml_kem_seed,
         listen_port,
         amnezia,
         peers,
         config_sha3_256: sha3_256(input.as_bytes()),
     })
+}
+
+/// Reject ML-KEM-768 settings that cannot yield one unambiguous preshared key.
+/// The engine applies the same rules when it resolves a peer, but failing here
+/// means a bad config never reaches a tunnel.
+fn validate_ml_kem_settings(has_seed: bool, peers: &[PeerConfig]) -> Result<(), String> {
+    for peer in peers {
+        let Some(ml_kem) = peer.ml_kem else {
+            continue;
+        };
+        if peer.preshared_key.is_some() {
+            return Err(
+                "a peer cannot set both preshared_key and ML-KEM-768 settings".to_owned(),
+            );
+        }
+        if ml_kem.shared_key.is_some() && ml_kem.ciphertext.is_some() {
+            return Err(
+                "a peer cannot set both ml_kem_shared_key and ml_kem_ciphertext".to_owned(),
+            );
+        }
+        if ml_kem.ciphertext.is_some() && !has_seed {
+            return Err("ml_kem_ciphertext requires the interface ml_kem_seed".to_owned());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -388,5 +444,84 @@ mod tests {
             "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nendpoint=vpn.example:51820\n"
         );
         assert!(parse_userspace_config(&config).is_err());
+    }
+
+    #[test]
+    fn parses_ml_kem_settings_for_both_psk_roles() {
+        let seed = [0x11u8; ml_kem::SEED_SIZE];
+        let encapsulation_key = ml_kem::encapsulation_key(&seed).unwrap();
+        let (ciphertext, shared_key) = ml_kem::encapsulate(&encapsulation_key).unwrap();
+
+        let decapsulator = format!(
+            "private_key={PRIVATE_KEY}\nml_kem_seed={}\npublic_key={PRIVATE_KEY}\nml_kem_ciphertext={}\n",
+            ml_kem::encode_base64(&seed),
+            ml_kem::encode_base64(&ciphertext),
+        );
+        let parsed = parse_userspace_config(&decapsulator).expect("valid decapsulator config");
+        assert_eq!(parsed.ml_kem_seed.as_ref().map(|seed| **seed), Some(seed));
+        assert_eq!(
+            parsed.peers[0]
+                .ml_kem
+                .unwrap()
+                .resolve(parsed.ml_kem_seed.as_ref().map(|seed| &**seed))
+                .unwrap(),
+            Some(shared_key),
+        );
+
+        // The encapsulating side already holds the shared secret, so it needs
+        // neither the seed nor the ciphertext.
+        let encapsulator = format!(
+            "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nml_kem_shared_key={}\n",
+            ml_kem::encode_base64(&shared_key),
+        );
+        let parsed = parse_userspace_config(&encapsulator).expect("valid encapsulator config");
+        assert!(parsed.ml_kem_seed.is_none());
+        assert_eq!(
+            parsed.peers[0].ml_kem.unwrap().resolve(None).unwrap(),
+            Some(shared_key),
+        );
+    }
+
+    #[test]
+    fn rejects_ml_kem_settings_that_cannot_derive_one_preshared_key() {
+        let seed = [0x11u8; ml_kem::SEED_SIZE];
+        let encapsulation_key = ml_kem::encapsulation_key(&seed).unwrap();
+        let (ciphertext, shared_key) = ml_kem::encapsulate(&encapsulation_key).unwrap();
+
+        // A ciphertext with no interface seed to decapsulate it.
+        let orphan = format!(
+            "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nml_kem_ciphertext={}\n",
+            ml_kem::encode_base64(&ciphertext),
+        );
+        assert!(parse_userspace_config(&orphan).is_err());
+
+        // Both roles at once.
+        let ambiguous = format!(
+            "private_key={PRIVATE_KEY}\nml_kem_seed={}\npublic_key={PRIVATE_KEY}\n\
+             ml_kem_ciphertext={}\nml_kem_shared_key={}\n",
+            ml_kem::encode_base64(&seed),
+            ml_kem::encode_base64(&ciphertext),
+            ml_kem::encode_base64(&shared_key),
+        );
+        assert!(parse_userspace_config(&ambiguous).is_err());
+
+        // ML-KEM and an explicit preshared key are two different PSK sources.
+        let conflicting = format!(
+            "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\npreshared_key={PRIVATE_KEY}\n\
+             ml_kem_shared_key={}\n",
+            ml_kem::encode_base64(&shared_key),
+        );
+        assert!(parse_userspace_config(&conflicting).is_err());
+
+        // Wrong length and non-base64 values.
+        let short = format!(
+            "private_key={PRIVATE_KEY}\nml_kem_seed={}\n",
+            ml_kem::encode_base64(&seed[..32]),
+        );
+        assert!(parse_userspace_config(&short).is_err());
+        let not_base64 = format!(
+            "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nml_kem_shared_key=!!!\n"
+        );
+        assert!(parse_userspace_config(&not_base64).is_err());
     }
 }

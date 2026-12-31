@@ -1,4 +1,4 @@
-use crate::{engine, key};
+use crate::{engine, key, ml_kem};
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -45,6 +45,101 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_derivePublicKey<'local>(
     let public_key = key::derive_public_key(private_key);
     private_key.zeroize();
     env.byte_array_from_slice(&public_key)
+        .map(JByteArray::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// ML-KEM-768 seed (`d || z`), 64 random bytes. This is the private key of the
+/// interface's post-quantum preshared-key establishment.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_generateMlKemSeed<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jbyteArray {
+    let Ok(seed) = ml_kem::generate_seed() else {
+        let _ = env.throw_new(
+            "java/lang/SecurityException",
+            "system random source is unavailable",
+        );
+        return ptr::null_mut();
+    };
+    env.byte_array_from_slice(&seed)
+        .map(JByteArray::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// ML-KEM-768 encapsulation key (1184 bytes) for an interface seed.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_deriveMlKemPublicKey<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    seed: JByteArray<'local>,
+) -> jbyteArray {
+    let Ok(seed) = env.convert_byte_array(&seed) else {
+        return ptr::null_mut();
+    };
+    let Ok(seed) = <[u8; ml_kem::SEED_SIZE]>::try_from(seed.as_slice()) else {
+        return ptr::null_mut();
+    };
+    let Ok(public_key) = ml_kem::encapsulation_key(&seed) else {
+        return ptr::null_mut();
+    };
+    env.byte_array_from_slice(&public_key)
+        .map(JByteArray::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Encapsulate to an ML-KEM-768 encapsulation key. Returns
+/// `ciphertext (1088) || shared secret (32)`, so the caller can store the
+/// ciphertext in the decapsulator's config and the secret in its own.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_mlKemEncapsulate<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    encapsulation_key: JByteArray<'local>,
+) -> jbyteArray {
+    let Ok(key) = env.convert_byte_array(&encapsulation_key) else {
+        return ptr::null_mut();
+    };
+    let Ok(key) = <[u8; ml_kem::ENCAPSULATION_KEY_SIZE]>::try_from(key.as_slice()) else {
+        return ptr::null_mut();
+    };
+    let Ok((ciphertext, shared_secret)) = ml_kem::encapsulate(&key) else {
+        return ptr::null_mut();
+    };
+    let mut combined = [0u8; ml_kem::CIPHERTEXT_SIZE + ml_kem::SHARED_SECRET_SIZE];
+    combined[..ml_kem::CIPHERTEXT_SIZE].copy_from_slice(&ciphertext);
+    combined[ml_kem::CIPHERTEXT_SIZE..].copy_from_slice(&shared_secret);
+    env.byte_array_from_slice(&combined)
+        .map(JByteArray::into_raw)
+        .unwrap_or(ptr::null_mut())
+}
+
+/// Recover the ML-KEM-768 shared secret from a ciphertext and an interface
+/// seed. Exposed so the configuration UI can verify a derived peer secret.
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_mlKemDecapsulate<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    seed: JByteArray<'local>,
+    ciphertext: JByteArray<'local>,
+) -> jbyteArray {
+    let Ok(seed) = env.convert_byte_array(&seed) else {
+        return ptr::null_mut();
+    };
+    let Ok(seed) = <[u8; ml_kem::SEED_SIZE]>::try_from(seed.as_slice()) else {
+        return ptr::null_mut();
+    };
+    let Ok(ciphertext) = env.convert_byte_array(&ciphertext) else {
+        return ptr::null_mut();
+    };
+    let Ok(ciphertext) = <[u8; ml_kem::CIPHERTEXT_SIZE]>::try_from(ciphertext.as_slice()) else {
+        return ptr::null_mut();
+    };
+    let Ok(shared_secret) = ml_kem::decapsulate(&seed, &ciphertext) else {
+        return ptr::null_mut();
+    };
+    env.byte_array_from_slice(&shared_secret)
         .map(JByteArray::into_raw)
         .unwrap_or(ptr::null_mut())
 }

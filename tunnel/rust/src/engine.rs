@@ -1,4 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::ml_kem;
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -97,6 +98,10 @@ impl EngineRecord {
         let config_sha3_256 = parsed.config_sha3_256;
         let private_key = StaticSecret::from(parsed.private_key);
         parsed.private_key.zeroize();
+        // Copy the ML-KEM-768 seed out before `parsed.peers` is moved: resolving
+        // a peer's post-quantum preshared key needs it, and the seed must not
+        // outlive engine construction.
+        let ml_kem_seed = parsed.ml_kem_seed.as_ref().map(|seed| **seed);
         validate_buffer_requirements(&parsed.amnezia)?;
         set_nonblocking(tun_fd.as_raw_fd()).map_err(|_| "unable to prepare TUN descriptor".to_owned())?;
 
@@ -116,7 +121,26 @@ impl EngineRecord {
                 amnezia.timing_ranges.persistent_keepalive = range;
             }
             let allowed_ips = peer_config.allowed_ips;
-            let preshared_key = peer_config.preshared_key.take().map(|key| *key);
+            // An explicit preshared_key wins; otherwise a peer configured for
+            // ML-KEM-768 derives it from the hybrid of the classical
+            // static-static ECDH and the ML-KEM-768 shared secret. Both peers
+            // compute the same value, and no ML-KEM field means no PSK at all.
+            let preshared_key = match peer_config.preshared_key.take() {
+                Some(key) => Some(*key),
+                None => match peer_config.ml_kem.unwrap_or_default().resolve(ml_kem_seed.as_ref())? {
+                    Some(mut shared_secret) => {
+                        let static_shared = private_key
+                            .diffie_hellman(&PublicKey::from(peer_config.public_key));
+                        let preshared_key = ml_kem::hybrid_preshared_key(
+                            static_shared.as_bytes(),
+                            &shared_secret,
+                        );
+                        ml_kem::zeroize_shared_secret(&mut shared_secret);
+                        Some(preshared_key)
+                    }
+                    None => None,
+                },
+            };
 
             let peer_amnezia = amnezia.clone();
             let tunnel = Tunn::new_with_amnezia3(
