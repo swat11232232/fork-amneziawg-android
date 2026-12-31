@@ -239,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // aead 0.6's Nonce::from_slice gives way to TryFrom
     fn ring_aead_is_byte_compatible_with_the_rustcrypto_backend() {
         use aead::{Aead, KeyInit, Payload};
         use chacha20poly1305::{ChaCha20Poly1305, Nonce};

@@ -41,6 +41,8 @@ fn ring_chacha20_poly1305_round_trips_on_the_host() {
         .expect("ring should seal the payload");
     assert_eq!(sealed.len(), b"amneziawg".len() + AEAD_TAG_LEN);
 
+    // ring's Nonce is consumed by value; build the same one-time value again.
+    let nonce = Nonce::assume_unique_for_key([0u8; 12]);
     let opened = key
         .open_in_place(nonce, Aad::from(&[] as &[u8]), &mut sealed)
         .expect("ring should open its own ciphertext");
