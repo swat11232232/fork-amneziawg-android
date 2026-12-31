@@ -1072,7 +1072,22 @@ mod tests {
             *provisioned.preshared_key,
             *wrong,
         ) {
-            HandshakeResult::Rejected(_) => {}
+            HandshakeResult::Rejected(error) => {
+                // Read the reason rather than swallowing it: the exchange must fail
+                // cryptographically. `DestinationBufferTooSmall`, `LockFailed` or
+                // `UnderLoad` would mean the test rejected the packet for a reason
+                // that has nothing to do with the pre-shared key, and would pass this
+                // assertion while proving nothing.
+                assert!(
+                    !matches!(
+                        error,
+                        WireGuardError::DestinationBufferTooSmall
+                            | WireGuardError::LockFailed
+                            | WireGuardError::UnderLoad
+                    ),
+                    "the handshake failed for a non-cryptographic reason: {error:?}"
+                );
+            }
             other => panic!("a mismatched pre-shared key must not yield a session, got {other:?}"),
         }
     }
