@@ -10,12 +10,11 @@ name: Post-quantum key establishment (ML-KEM-768)
 #                     implicit rejection, the hybrid derivation, and the awgtun
 #                     handshake tests that prove the derived key reaches the session
 #                     keys.
-#   android-binding - `PostQuantum.java` against the real host `libawg_rust.so`, the
-#                     cheap way to catch a JNI name mismatch before it is a crash on a
-#                     phone.
-#   android-abis    - the new dependency has to compile for every ABI the APK ships,
-#                     including the NEON path ml-kem takes on aarch64 and the
-#                     runtime-detected AVX2 path on x86-64.
+#   android         - one Gradle invocation for both Android concerns: the JVM tests
+#                     against the real host `libawg_rust.so` (a JNI name mismatch would
+#                     otherwise only show up as an UnsatisfiedLinkError on a device), and
+#                     the pinned cargo-ndk build for all four shipped ABIs, which is what
+#                     compiles ml-kem's aarch64 NEON and x86-64 AVX2 code paths.
 #
 # `cargo clippy` and the engine's whole `--lib` suite already run in rust-crates.yml,
 # which triggers on `tunnel/rust/src/**`; this workflow adds the post-quantum-specific
@@ -126,9 +125,16 @@ jobs:
           log: ${{ runner.temp }}/pq-test.log
           title: PQ known-answer
 
-  android-binding:
-    name: "JNI binding (JVM tests against the host library)"
+  android:
+    name: "Android: JNI binding and all shipped ABIs"
     runs-on: ubuntu-latest
+    # One Gradle invocation covers both post-quantum Android concerns. The debug
+    # variant's Rust step is `buildRustAndroid`, i.e. `cargo ndk` for arm64-v8a,
+    # armeabi-v7a, x86 and x86_64: that compiles (and links) ml-kem's aarch64 NEON
+    # and x86-64 AVX2 paths, which no host test run ever touches. The same task then
+    # produces the host `libawg_rust.so` for the JVM tests via
+    # `buildRustHostForTests`, which is what catches a JNI name mismatch in
+    # `PostQuantum.java` before it becomes an UnsatisfiedLinkError on a phone.
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -149,31 +155,32 @@ jobs:
 
       - name: Export Android NDK path for Cargo
         shell: bash
+        # cargo-ndk warns when ANDROID_NDK_HOME and ANDROID_NDK_ROOT disagree, and the
+        # runner image ships a different NDK than the one this project pins: set both to
+        # the pinned version so the Gradle Rust task uses it.
         run: |
           set -euo pipefail
           SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
           NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
           test -d "${NDK_ROOT}" || { echo "Android NDK not found at ${NDK_ROOT}" >&2; exit 1; }
           echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_ROOT}" >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          # Without these targets `cargo ndk` fails inside the Gradle task with
+          # "error[E0463]: can't find crate for `core`".
+          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tunnel/rust
 
-      # `:tunnel:testDebugUnitTest` compiles the debug variant, whose Rust task is
-      # `buildRustAndroid` (cargo-ndk), not just the host build. Without cargo-ndk the
-      # Gradle run dies with "no such command: `ndk`", which is exactly what CI reported.
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
-
-      # `tunnel/build.gradle.kts` builds the host `libawg_rust.so`
-      # (`buildRustHostForTests`) and puts it on `java.library.path` for every `Test`
-      # task, so this exercises the real native symbols. Filtered to PostQuantumTest:
-      # the module's other JVM tests belong to the Android build workflow.
       - name: Run the post-quantum JVM tests
         shell: bash
         run: |
@@ -181,98 +188,11 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --no-daemon --stacktrace --console=plain \
             :tunnel:testDebugUnitTest --tests "org.amnezia.awg.crypto.PostQuantumTest" 2>&1 \
-            | tee "$RUNNER_TEMP/pq-jvm.log"
+            | tee "$RUNNER_TEMP/pq-android.log"
 
       - name: Report diagnostics
         if: always()
         uses: ./.github/actions/cargo-diagnostics
         with:
-          log: ${{ runner.temp }}/pq-jvm.log
-          title: PQ JVM binding
-
-  android-abis:
-    name: "Cross-check the shipped Android ABIs"
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # `cc_prefix` is the NDK's own compiler-wrapper name; the API level (21, the
-        # module's minimum) is appended by the job. `target` is the Rust triple.
-        include:
-          - target: aarch64-linux-android
-            cc_prefix: aarch64-linux-android
-          - target: armv7-linux-androideabi
-            cc_prefix: armv7a-linux-androideabi
-          - target: i686-linux-android
-            cc_prefix: i686-linux-android
-          - target: x86_64-linux-android
-            cc_prefix: x86_64-linux-android
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      # `jni` resolves its constants through jni-sys; a JDK on the path keeps this
-      # check identical to what Gradle's cargo-ndk invocation sees.
-      - name: Set up JDK
-        uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
-        with:
-          packages: platform-tools ndk;26.1.10909125
-
-      - name: Point cc-rs at the NDK toolchain
-        shell: bash
-        # A bare `cargo check --target *-linux-android` reaches C code (zstd-sys, via the
-        # RPC stack), and cc-rs then looks for a compiler named after the target triple,
-        # which the NDK does not provide: it ships versioned wrappers such as
-        # `aarch64-linux-android21-clang`. The CI run showed the failure mode clearly —
-        # "Compiler family detection failed ... failed to find tool
-        # aarch64-linux-android-clang". Gradle/cargo-ndk already does this mapping; this
-        # job has to do it too.
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
-          NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
-          test -d "${NDK_ROOT}" || { echo "Android NDK not found at ${NDK_ROOT}" >&2; exit 1; }
-          BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          ENV_TARGET=$(echo "${{ matrix.target }}" | tr 'a-z.-' 'A-Z__')
-          {
-            echo "ANDROID_NDK_HOME=${NDK_ROOT}"
-            echo "CC_${ENV_TARGET}=${BIN}/${{ matrix.cc_prefix }}21-clang"
-            echo "CXX_${ENV_TARGET}=${BIN}/${{ matrix.cc_prefix }}21-clang++"
-            echo "AR_${ENV_TARGET}=${BIN}/llvm-ar"
-            echo "RANLIB_${ENV_TARGET}=${BIN}/llvm-ranlib"
-          } >> "$GITHUB_ENV"
-
-      - name: Set up Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: tunnel/rust
-          key: ${{ matrix.target }}
-
-      # `cargo check` is the point: ml-kem switches to NEON on aarch64 and to
-      # runtime-detected AVX2 on x86-64, and none of that is compiled by the host test
-      # run. Linking stays in the Gradle job.
-      - name: Check ${{ matrix.target }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo check --release --target ${{ matrix.target }} \
-            --manifest-path tunnel/rust/Cargo.toml 2>&1 \
-            | tee "$RUNNER_TEMP/pq-${{ matrix.target }}.log"
-
-      - name: Report diagnostics
-        if: always()
-        uses: ./.github/actions/cargo-diagnostics
-        with:
-          log: ${{ runner.temp }}/pq-${{ matrix.target }}.log
-          title: PQ ${{ matrix.target }}
+          log: ${{ runner.temp }}/pq-android.log
+          title: PQ android
