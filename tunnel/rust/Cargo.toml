@@ -37,7 +37,7 @@ uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
 
 [dev-dependencies]
-otherparse = "0.21"
+etherparse = "0.21"
 lz4_flex = "0.14"
 rustix = { version = "1", features = ["stdio"] }
 
