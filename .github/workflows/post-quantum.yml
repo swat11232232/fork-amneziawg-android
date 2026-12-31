@@ -164,6 +164,12 @@ jobs:
         with:
           workspaces: tunnel/rust
 
+      # `:tunnel:testDebugUnitTest` compiles the debug variant, whose Rust task is
+      # `buildRustAndroid` (cargo-ndk), not just the host build. Without cargo-ndk the
+      # Gradle run dies with "no such command: `ndk`", which is exactly what CI reported.
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
       # `tunnel/build.gradle.kts` builds the host `libawg_rust.so`
       # (`buildRustHostForTests`) and puts it on `java.library.path` for every `Test`
       # task, so this exercises the real native symbols. Filtered to PostQuantumTest:
@@ -190,11 +196,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - aarch64-linux-android
-          - armv7-linux-androideabi
-          - i686-linux-android
-          - x86_64-linux-android
+        # `cc_prefix` is the NDK's own compiler-wrapper name; the API level (21, the
+        # module's minimum) is appended by the job. `target` is the Rust triple.
+        include:
+          - target: aarch64-linux-android
+            cc_prefix: aarch64-linux-android
+          - target: armv7-linux-androideabi
+            cc_prefix: armv7a-linux-androideabi
+          - target: i686-linux-android
+            cc_prefix: i686-linux-android
+          - target: x86_64-linux-android
+            cc_prefix: x86_64-linux-android
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -206,6 +218,35 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools ndk;26.1.10909125
+
+      - name: Point cc-rs at the NDK toolchain
+        shell: bash
+        # A bare `cargo check --target *-linux-android` reaches C code (zstd-sys, via the
+        # RPC stack), and cc-rs then looks for a compiler named after the target triple,
+        # which the NDK does not provide: it ships versioned wrappers such as
+        # `aarch64-linux-android21-clang`. The CI run showed the failure mode clearly —
+        # "Compiler family detection failed ... failed to find tool
+        # aarch64-linux-android-clang". Gradle/cargo-ndk already does this mapping; this
+        # job has to do it too.
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/.android/sdk}}"
+          NDK_ROOT="${SDK_ROOT}/ndk/26.1.10909125"
+          test -d "${NDK_ROOT}" || { echo "Android NDK not found at ${NDK_ROOT}" >&2; exit 1; }
+          BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          ENV_TARGET=$(echo "${{ matrix.target }}" | tr 'a-z.-' 'A-Z__')
+          {
+            echo "ANDROID_NDK_HOME=${NDK_ROOT}"
+            echo "CC_${ENV_TARGET}=${BIN}/${{ matrix.cc_prefix }}21-clang"
+            echo "CXX_${ENV_TARGET}=${BIN}/${{ matrix.cc_prefix }}21-clang++"
+            echo "AR_${ENV_TARGET}=${BIN}/llvm-ar"
+            echo "RANLIB_${ENV_TARGET}=${BIN}/llvm-ranlib"
+          } >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
