@@ -1026,8 +1026,8 @@ fn encapsulate_hydra(peer: &mut PeerRuntime, packet: &[u8], output: &mut [u8]) -
     }
     hydra
         .outbound
-        .extend_from_slice(&(packet.len() as u16).to_be_bytes());
-    hydra.outbound.extend_from_slice(packet);
+        .extend((packet.len() as u16).to_be_bytes().iter().copied());
+    hydra.outbound.extend(packet.iter().copied());
     pump_hydra_outbound(peer, output)
 }
 
