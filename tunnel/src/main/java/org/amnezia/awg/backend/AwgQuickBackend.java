@@ -28,7 +28,6 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 
 import androidx.annotation.Nullable;
@@ -272,11 +271,29 @@ public final class AwgQuickBackend implements Backend {
     private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state) throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
 
-        Objects.requireNonNull(config, "Trying to set state up with a null config");
+        // Tearing a tunnel down can legitimately happen without a stored config (e.g. the
+        // interface was raised by a previous process and this one never saw its configuration,
+        // such as after an app update). awg-quick still needs a parseable config file to derive
+        // the interface name from, so write a placeholder: no peers, a dummy never-used private
+        // key. It is only fed to `awg-quick down` and the temporary file is deleted right after.
+        Config effectiveConfig = config;
+        if (effectiveConfig == null) {
+            if (state == State.UP)
+                throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
+            try {
+                effectiveConfig = Config.parse(new java.io.ByteArrayInputStream(
+                        "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
+                                .getBytes(StandardCharsets.UTF_8)));
+            } catch (final Exception e) {
+                final Exception be = new BackendException(Reason.TUNNEL_MISSING_CONFIG);
+                be.initCause(e);
+                throw be;
+            }
+        }
 
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");
         try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {
-            stream.write(config.toAwgQuickString().getBytes(StandardCharsets.UTF_8));
+            stream.write(effectiveConfig.toAwgQuickString().getBytes(StandardCharsets.UTF_8));
         }
         String command = String.format("awg-quick %s '%s'",
                 state.toString().toLowerCase(Locale.ENGLISH), tempFile.getAbsolutePath());
@@ -289,7 +306,7 @@ public final class AwgQuickBackend implements Backend {
             throw new BackendException(Reason.AWG_QUICK_CONFIG_ERROR_CODE, result);
 
         if (state == State.UP) {
-            runningConfigs.put(tunnel, config);
+            runningConfigs.put(tunnel, effectiveConfig);
             currentTunnel = tunnel;
             launchStatusJob();
         } else {

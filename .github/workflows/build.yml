@@ -75,6 +75,13 @@ jobs:
         set -euo pipefail
         cargo test --manifest-path tunnel/rust/Cargo.toml --message-format short 2>&1 | tee "$RUNNER_TEMP/rust-test.log"
 
+    - name: Test config parser (JVM)
+      shell: bash
+      run: |
+        set -euo pipefail
+        chmod +x ./gradlew
+        ./gradlew --no-daemon --console=plain :tunnel:testDebugUnitTest
+
     # Expose the useful compiler/test diagnostics as check annotations so they
     # remain visible even when a runner log cannot be downloaded.
     - name: Report Rust test diagnostics

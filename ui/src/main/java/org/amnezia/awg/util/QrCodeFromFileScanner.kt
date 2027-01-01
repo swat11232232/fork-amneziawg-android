@@ -83,7 +83,13 @@ class QrCodeFromFileScanner(
             } catch (e: Exception) {
                 Log.e(TAG, "Original image scan finished with error: $e, will try downscaled image")
                 val scaleBitmap = downscaleBitmap(originalBitmap, 500)
-                scanBitmapForResult(originalBitmap).also { scaleBitmap.recycle() }
+                try {
+                    scanBitmapForResult(scaleBitmap).also {
+                        Log.d(TAG, "Found result in downscaled image")
+                    }
+                } finally {
+                    scaleBitmap.recycle()
+                }
             } finally {
                 originalBitmap.recycle()
             }

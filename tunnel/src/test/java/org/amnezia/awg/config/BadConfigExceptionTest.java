@@ -31,7 +31,9 @@ public class BadConfigExceptionTest {
             "missing-section",
             "syntax-error",
             "unknown-attribute",
-            "unknown-section"
+            "unknown-section",
+            "empty-value",
+            "keepalive-out-of-range"
     };
 
     @AfterClass
@@ -63,6 +65,36 @@ public class BadConfigExceptionTest {
         } catch (final IOException e) {
             e.printStackTrace();
             fail("IOException thrown during test");
+        }
+    }
+
+    @Test
+    public void throws_correctly_with_INVALID_VALUE_reason_for_empty_endpoint() {
+        try {
+            Config.parse(CONFIG_MAP.get("empty-value"));
+            fail("Config parsing must fail in this test");
+        } catch (final BadConfigException e) {
+            assertEquals(e.getReason(), Reason.INVALID_VALUE);
+            assertEquals(e.getLocation(), Location.ENDPOINT);
+            assertEquals(e.getSection(), Section.PEER);
+        } catch (final IOException e) {
+            e.printStackTrace();
+            fail("IOException thrown during test");
+        }
+    }
+
+    @Test
+    public void throws_correctly_with_INVALID_VALUE_reason_for_out_of_range_keepalive() {
+        try {
+            Config.parse(CONFIG_MAP.get("keepalive-out-of-range"));
+            fail("Config parsing must fail in this test");
+        } catch (final BadConfigException e) {
+            assertEquals(e.getReason(), Reason.INVALID_VALUE);
+            assertEquals(e.getLocation(), Location.PERSISTENT_KEEPALIVE);
+            assertEquals(e.getSection(), Section.PEER);
+        } catch (final IOException e) {
+            e.printStackTrace();
+            fail("IOException throwing during test");
         }
     }
 

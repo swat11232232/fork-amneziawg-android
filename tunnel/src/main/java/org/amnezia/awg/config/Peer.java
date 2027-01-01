@@ -279,7 +279,7 @@ public final class Peer {
 
         public Builder setPersistentKeepalive(final int persistentKeepalive)
                 throws BadConfigException {
-            if (persistentKeepalive < 0)
+            if (persistentKeepalive < 0 || persistentKeepalive > 65535)
                 throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
                         Reason.INVALID_VALUE, String.valueOf(persistentKeepalive));
             return setPersistentKeepalive(String.valueOf(persistentKeepalive));
@@ -287,16 +287,43 @@ public final class Peer {
 
         /**
          * Sets the persistent keepalive from a string. Empty or {@code "off"} disables it
-         * (WireGuard compatibility); otherwise the trimmed value is stored as-is.
+         * (WireGuard compatibility); otherwise the value is either a single number of
+         * seconds ({@code "25"}) or an AmneziaWG 3 range ({@code "22-30"}). Each part must
+         * be an integer in 0..65535 and the range bounds must be ordered. Invalid input is
+         * rejected here instead of surfacing later as an engine startup failure.
          */
         public Builder setPersistentKeepalive(final String persistentKeepalive)
                 throws BadConfigException {
             final String trimmed = persistentKeepalive.trim();
             if (trimmed.isEmpty() || trimmed.equalsIgnoreCase("off")) {
                 this.persistentKeepalive = Optional.empty();
-            } else {
-                this.persistentKeepalive = Optional.of(trimmed);
+                return this;
             }
+            final String[] parts = trimmed.split("-", -1);
+            if (parts.length > 2)
+                throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                        Reason.INVALID_NUMBER, trimmed);
+            final int[] bounds = new int[parts.length];
+            for (int i = 0; i < parts.length; ++i) {
+                try {
+                    bounds[i] = Integer.parseInt(parts[i].trim());
+                } catch (final NumberFormatException e) {
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                            trimmed, e);
+                }
+                if (bounds[i] < 0 || bounds[i] > 65535)
+                    throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                            Reason.INVALID_VALUE, trimmed);
+            }
+            if (bounds.length == 2 && bounds[0] > bounds[1])
+                throw new BadConfigException(Section.PEER, Location.PERSISTENT_KEEPALIVE,
+                        Reason.INVALID_VALUE, trimmed);
+            final String normalized;
+            if (bounds.length == 2)
+                normalized = bounds[0] + "-" + bounds[1];
+            else
+                normalized = String.valueOf(bounds[0]);
+            this.persistentKeepalive = Optional.of(normalized);
             return this;
         }
 

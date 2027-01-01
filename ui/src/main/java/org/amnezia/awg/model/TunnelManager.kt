@@ -73,10 +73,11 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     /**
      * Fetch the active userspace tunnel's per-peer pacing feedback over the local ConnectRPC
-     * service (the same data the Rust Titanium pacer consumes). Returns null when the tunnel
-     * is down or uses the kernel backend. Note that delivered/elapsed are measured since the
-     * previous call: the engine's Titanium poller calls this endpoint every timer tick, so
-     * Android-side reads observe the baseline it shares with that poller.
+     * service (the same raw awgtun counters the in-process Rust Titanium pacer consumes via
+     * its lock-free feed). Returns null when the tunnel is down or uses the kernel backend.
+     * Note that delivered/elapsed are measured since the previous RPC call: the ConnectRPC
+     * handler keeps its own delivered/elapsed baseline, independent of the one the pacer
+     * uses, so UI polling cannot shorten the window the pacer sees.
      */
     suspend fun getPeerPacingStats(tunnel: ObservableTunnel): List<PeerPacingStats>? {
         val backend = getBackend() as? RustBackend ?: return null

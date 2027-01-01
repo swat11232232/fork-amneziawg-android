@@ -12,6 +12,7 @@ import android.util.Log
 import androidx.fragment.app.FragmentManager
 import org.amnezia.awg.Application
 import org.amnezia.awg.R
+import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.fragment.ConfigNamingDialogFragment
 import org.amnezia.awg.model.ObservableTunnel
 import org.amnezia.awg.config.Config
@@ -41,7 +42,7 @@ object TunnelImporter {
                 }
             }
             if (name.isEmpty()) {
-                name = Uri.decode(uri.lastPathSegment)
+                name = Uri.decode(uri.lastPathSegment ?: "")
             }
             var idx = name.lastIndexOf('/')
             if (idx >= 0) {
@@ -80,13 +81,13 @@ object TunnelImporter {
                             throwables.add(e)
                             null
                         }?.let {
-                            val nameCopy = name
+                            val nameCopy = sanitizeTunnelName(name)
                             futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().create(nameCopy, it) })
                         }
                     }
                 }
             } else {
-                futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().create(name, Config.parse(contentResolver.openInputStream(uri)!!)) })
+                futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().create(sanitizeTunnelName(name), Config.parse(contentResolver.openInputStream(uri)!!)) })
             }
 
             if (futureTunnels.isEmpty()) {
@@ -121,6 +122,24 @@ object TunnelImporter {
             onTunnelImportFinished(emptyList(), listOf<Throwable>(e), messageCallback)
         }
     }
+
+    /**
+     * Turn a file name (or zip entry name) into a name the Linux TUN interface
+     * can carry: map every character outside the interface-name alphabet onto
+     * '_' and truncate to the 15-character limit. Importing a config whose
+     * file name is longer (or contains e.g. spaces) must not fail with
+     * "invalid name" - the imported tunnel just gets a shortened name.
+     */
+    private fun sanitizeTunnelName(raw: String): String {
+        val cleaned = StringBuilder(raw.length)
+        for (ch in raw) {
+            cleaned.append(if (isValidNameChar(ch)) ch else '_')
+        }
+        return cleaned.toString().take(Tunnel.NAME_MAX_LENGTH).ifEmpty { "tunnel" }
+    }
+
+    private fun isValidNameChar(c: Char): Boolean =
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '_' || c == '=' || c == '+' || c == '.' || c == '-'
 
     private fun onTunnelImportFinished(tunnels: List<ObservableTunnel>, throwables: Collection<Throwable>, messageCallback: (CharSequence) -> Unit) {
         val context = Application.get().applicationContext
