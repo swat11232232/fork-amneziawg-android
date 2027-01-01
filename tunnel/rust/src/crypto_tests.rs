@@ -122,12 +122,16 @@ fn ring_matches_the_rfc8439_aead_vector() {
     assert_eq!(buffer, EXPECTED_CIPHERTEXT);
     assert_eq!(tag.as_ref(), EXPECTED_TAG);
 
-    // The RustCrypto reference must open ring's packet, and vice versa.
+    // The RustCrypto reference must open ring's packet under the same AAD.
     let mut wire = EXPECTED_CIPHERTEXT.to_vec();
     wire.extend_from_slice(&EXPECTED_TAG);
     let rc_nonce: &chacha20poly1305::Nonce = nonce.as_slice().try_into().unwrap();
+    let payload = chacha20poly1305::aead::Payload {
+        aad: &aad,
+        msg: wire.as_slice(),
+    };
     let opened = rustcrypto_cipher(&key)
-        .decrypt(rc_nonce, wire.as_slice())
+        .decrypt(rc_nonce, payload)
         .expect("RustCrypto should open the RFC vector sealed by ring");
     assert_eq!(opened, plaintext);
 }
