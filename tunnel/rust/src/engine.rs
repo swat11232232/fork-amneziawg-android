@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -734,8 +734,8 @@ async fn recv_datagram_ecn(
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, bool)> {
     loop {
-        match socket.try_io(tokio::io::Interest::READABLE, |sock| {
-            recvmsg_ecn(sock.as_raw_fd(), buf)
+        match socket.try_io(tokio::io::Interest::READABLE, || {
+            recvmsg_ecn(socket.as_fd().as_raw_fd(), buf)
         }) {
             Ok(Ok(received)) => return Ok(received),
             Ok(Err(error))
@@ -796,9 +796,12 @@ fn control_ecn(msg: &libc::msghdr) -> u8 {
         if (level == libc::IPPROTO_IP && kind == libc::IP_TOS)
             || (level == libc::IPPROTO_IPV6 && kind == libc::IPV6_TCLASS)
         {
+            // CMSG_ALIGN equivalent: the data starts after the header
+            // padded to a usize boundary (libc has no CMSG_ALIGN fn).
+            let header = std::mem::size_of::<libc::cmsghdr>();
+            let align = std::mem::size_of::<usize>();
             let needed =
-                libc::CMSG_ALIGN(std::mem::size_of::<libc::cmsghdr>())
-                    + std::mem::size_of::<libc::c_int>();
+                header.div_ceil(align) * align + std::mem::size_of::<libc::c_int>();
             if unsafe { (*cmsg).cmsg_len } >= needed {
                 let data = unsafe { libc::CMSG_DATA(cmsg) };
                 let value = unsafe { std::ptr::read_unaligned(data.cast::<libc::c_int>()) };

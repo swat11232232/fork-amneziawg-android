@@ -440,7 +440,7 @@ impl TitaniumController {
                     // L4S queues are shallow by design (about a
                     // millisecond): RTT inflation of a few percent is
                     // already queue this flow must not build.
-                    minimum * L4S_QUEUEING_RTT_FACTOR + L4S_QUEUEING_RTT_MARGIN
+                    minimum.mul_f64(L4S_QUEUEING_RTT_FACTOR) + L4S_QUEUEING_RTT_MARGIN
                 } else {
                     minimum * 2 + QUEUEING_RTT_MARGIN
                 };
