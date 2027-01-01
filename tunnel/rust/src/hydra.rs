@@ -505,6 +505,11 @@ mod tests {
     fn udp4(src_port: u16, dst_port: u16, tag: u8, total_len: usize) -> Vec<u8> {
         let mut p = vec![tag; total_len];
         p[0] = 0x45;
+        // Fragmentation field must be zeroed explicitly: the tag fill would
+        // otherwise leave a non-zero fragment offset, and the classifier
+        // would (correctly) refuse to read ports from a non-first fragment.
+        p[6] = 0;
+        p[7] = 0;
         p[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
         p[4] = 0x12;
         p[5] = 0x34;
