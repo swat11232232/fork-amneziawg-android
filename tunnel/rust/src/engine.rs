@@ -1,4 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::{HydraConfig, HydraConnection};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -11,11 +12,11 @@ use awgtun::x25519::{PublicKey, StaticSecret};
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,20 +39,14 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
-/// L4S (RFC 9330/9331) rollout switch for the tunnel sockets and the
-/// Titanium pacer they feed. When on, peer sockets tag datagrams ECT(1)
-/// and ask the kernel to report received ECN fields, and Titanium runs
-/// its CE-responsive scalable law with Classic-AQM fallback detection.
-/// (The CE receive path itself is always active; without the socket
-/// options no control message arrives and the feedback reads as
-/// not-marked.)
-///
-/// Off by default for now: ECT(1) is dropped by a minority of
-/// middleboxes, and per-path probing (mark, and fall back if loss
-/// tracks the marking) is the planned hardening before this becomes
-/// the default. Flipping this one constant turns the whole mechanism
-/// on - see the L4S section in `titanium`.
-const L4S_ENABLED: bool = false;
+/// HYDRA packet ceiling inside the tunnel: the HYDRA packet plus the
+/// fake-IP shim (at most 40 B) and WireGuard transport overhead must
+/// stay comfortably below ordinary path MTUs once encapsulated.
+const HYDRA_MAX_PAYLOAD: usize = 1152;
+/// Backlog cap for framed-but-unsent inner packets per HYDRA peer: past
+/// this, new packets are dropped (inner TCP retransmits) instead of
+/// buffering without bound behind a stalled peer.
+const HYDRA_MAX_OUTBOUND_BACKLOG: usize = 8 * 1024 * 1024;
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -59,6 +54,62 @@ struct PeerRuntime {
     allowed_ips: Vec<IpPrefix>,
     amnezia: Amnezia3Config,
     tunnel: Tunn,
+    // HYDRA multiplexing state, present only for peers whose config opts
+    // in (`Hydra = true`, both ends must agree). `None` keeps the stock
+    // raw path.
+    hydra: Option<PeerHydra>,
+}
+
+/// One peer's HYDRA state. Inner IP packets travel length-prefixed on a
+/// unidirectional stream in each direction; HYDRA packets become
+/// WireGuard inner payloads behind a minimal fake-IP shim (see
+/// `wrap_hydra_packet`), so the surrounding tunnel authenticates and
+/// encrypts them and peer demultiplexing by WireGuard header is
+/// untouched.
+struct PeerHydra {
+    conn: HydraConnection,
+    send_stream: u64,
+    recv_stream: u64,
+    /// Representative source address for shim packets: the network
+    /// address of one of the peer's allowed prefixes, so awgtun's inner
+    /// source check and the engine's allowed-IPs check both accept the
+    /// wrapped packets.
+    shim_src: IpAddr,
+    /// Framed inner packets waiting for HYDRA flow-control credit:
+    /// 2-byte big-endian length + IP packet, repeatedly.
+    outbound: VecDeque<u8>,
+    /// Stream bytes received but not yet split into framed packets.
+    inbound: Vec<u8>,
+}
+
+fn new_peer_hydra(is_client: bool, allowed_ips: &[IpPrefix]) -> Option<PeerHydra> {
+    let mut config = HydraConfig::new(is_client);
+    // The defaults (64 KiB per stream) would cap a tunnel at
+    // window/RTT; a tunneled flow needs a window above the path BDP,
+    // like any transport over a 100 ms-class RTT. Memory stays bounded
+    // by these windows per peer.
+    config.stream_credit = 4 * 1024 * 1024;
+    config.connection_credit = 16 * 1024 * 1024;
+    let mut conn = HydraConnection::new(config).ok()?;
+    let send_stream = conn.open_uni().ok()?;
+    // The peer's first unidirectional stream sits in the opposite
+    // quadrant (client uni IDs start at 2, server uni IDs at 3); both
+    // ends run this same construction, so the ID is a known constant.
+    let recv_stream = if is_client { 3 } else { 2 };
+    let shim_src = allowed_ips
+        .iter()
+        .map(|prefix| prefix.network_address())
+        .find(|address| address.is_ipv4())
+        .or_else(|| allowed_ips.first().map(|prefix| prefix.network_address()))
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    Some(PeerHydra {
+        conn,
+        send_stream,
+        recv_stream,
+        shim_src,
+        outbound: VecDeque::new(),
+        inbound: Vec::new(),
+    })
 }
 
 struct EngineState {
@@ -151,19 +202,27 @@ impl EngineRecord {
                 peer_index,
                 prefix,
             }));
+            // The endpoint heuristic picks the HYDRA role: a peer we
+            // dial (config endpoint present) is the client side of the
+            // stream-ID quadrants; a listening peer is the server side.
+            let hydra = if peer_config.hydra {
+                new_peer_hydra(peer_config.endpoint.is_some(), &allowed_ips)
+            } else {
+                None
+            };
             peers.push(PeerRuntime {
                 public_key: peer_config.public_key,
                 endpoint: peer_config.endpoint,
                 allowed_ips,
                 amnezia: peer_amnezia,
                 tunnel,
+                hydra,
             });
         }
 
         let udp4 = bind_udp_socket(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), parsed.listen_port),
             false,
-            L4S_ENABLED,
         )
         .map_err(|_| "unable to open IPv4 UDP socket".to_owned())?;
         let bound_listen_port = udp4
@@ -179,7 +238,6 @@ impl EngineRecord {
         let udp6 = bind_udp_socket(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bound_listen_port),
             true,
-            L4S_ENABLED,
         )
         .ok();
         if udp6.is_none()
@@ -408,25 +466,7 @@ fn validate_buffer_requirements(config: &Amnezia3Config) -> Result<(), String> {
     Ok(())
 }
 
-fn set_socket_int_option(fd: RawFd, level: i32, option: i32, value: i32) -> io::Result<()> {
-    // The fd is borrowed from a live socket for the duration of the call.
-    let result = unsafe {
-        libc::setsockopt(
-            fd,
-            level,
-            option,
-            (&raw const value).cast::<libc::c_void>(),
-            std::mem::size_of::<i32>() as libc::socklen_t,
-        )
-    };
-    if result != 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn bind_udp_socket(address: SocketAddr, v6_only: bool, l4s: bool) -> io::Result<StdUdpSocket> {
+fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocket> {
     let domain = if address.is_ipv4() {
         Domain::IPV4
     } else {
@@ -440,23 +480,6 @@ fn bind_udp_socket(address: SocketAddr, v6_only: bool, l4s: bool) -> io::Result<
     // turnOn binds the configured listen port.
     if address.is_ipv6() {
         socket.set_only_v6(v6_only)?;
-    }
-    if l4s {
-        // L4S (RFC 9330/9331): tag every datagram ECT(1) in the ECN
-        // field so L4S AQMs give it shallow-queue treatment, and ask
-        // the kernel to report each received datagram's ECN field
-        // (IP_RECVTOS / IPV6_RECVTCLASS, RFC 10055) so Titanium can
-        // react to CE marks. Marking is socket-wide: the tunnel's
-        // datagrams are one traffic class, and Classic paths treat
-        // ECT(1) as plain ECN-capable.
-        let fd = socket.as_raw_fd();
-        if address.is_ipv4() {
-            set_socket_int_option(fd, libc::IPPROTO_IP, libc::IP_TOS, 2)?;
-            set_socket_int_option(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1)?;
-        } else {
-            set_socket_int_option(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, 2)?;
-            set_socket_int_option(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
-        }
     }
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(address))?;
@@ -569,7 +592,7 @@ async fn run_engine(
         v4: udp4,
         v6: udp6,
         amnezia,
-        titanium: Arc::new(TitaniumPacer::with_l4s(L4S_ENABLED)),
+        titanium: Arc::new(TitaniumPacer::new()),
         pacing_feed,
     };
     let _ = startup.send(Ok(()));
@@ -670,7 +693,7 @@ async fn network_to_tun(
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let (read, source, ce) = recv_datagram_ecn(&socket, &mut input[..]).await?;
+        let (read, source) = socket.recv_from(&mut input[..]).await?;
         let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
 
         if !actions.tunnel.is_empty() {
@@ -680,10 +703,6 @@ async fn network_to_tun(
             // next handshake (which may be minutes away).
             let now = Instant::now();
             sockets.titanium.on_inbound(source, now);
-            // L4S: the kernel's report of this datagram's ECN field rides
-            // along - CE marks are the pacer's primary congestion signal
-            // in L4S mode, and a no-op while it runs Classic.
-            sockets.titanium.on_ecn_datagram(source, ce, now);
         }
 
         send_network_packets(&sockets, actions.network).await;
@@ -714,126 +733,6 @@ async fn tunnel_timers(
         // published: reading it costs a handful of atomic loads in this same
         // task, with no HTTP request, protobuf round trip or task wakeup.
         sockets.titanium.pump(&sockets.pacing_feed, Instant::now());
-    }
-}
-
-/// ECN codepoint for Congestion Experienced (both low bits set).
-const ECN_CE: u8 = 0x03;
-
-/// Receive one datagram with its ECN outcome: whether the received IP
-/// header's ECN field carries CE (RFC 10055), L4S's congestion signal.
-/// `UdpSocket::recv_from` cannot report ancillary data, so this runs raw
-/// `recvmsg` under the socket's readiness guard - the same `try_io`
-/// pattern as the TUN reads, and the loop structure of tokio's own
-/// `UdpSocket::recv`. Without the receive-TOS socket options (set when
-/// L4S is enabled) the kernel attaches no control message and the
-/// outcome reads back as not-marked, which is also the correct answer
-/// on a path without ECN delivery.
-async fn recv_datagram_ecn(
-    socket: &UdpSocket,
-    buf: &mut [u8],
-) -> io::Result<(usize, SocketAddr, bool)> {
-    loop {
-        // try_io flattens the closure's Result: WouldBlock is both the
-        // not-ready signal and a spurious-wakeup recvmsg, and either
-        // way the right move is to wait for the next readable edge.
-        match socket.try_io(tokio::io::Interest::READABLE, || {
-            recvmsg_ecn(socket.as_fd().as_raw_fd(), buf)
-        }) {
-            Ok(received) => return Ok(received),
-            Err(error)
-                if error.kind() == io::ErrorKind::WouldBlock
-                    || error.kind() == io::ErrorKind::Interrupted =>
-            {
-                socket.readable().await?;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-fn recvmsg_ecn(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, bool)> {
-    // The fd stays owned by the caller's socket for the whole call.
-    let mut source: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
-        iov_len: buf.len(),
-    };
-    // One control slot answers the TOS/TCLASS query; the slack keeps
-    // the kernel from truncating the answer if it ever attaches more.
-    let mut control = [0u8; 256];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = (&raw mut source).cast::<libc::c_void>();
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    msg.msg_iov = &raw mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
-    msg.msg_controllen = control.len();
-    let received = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
-    if received < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let source = sockaddr_to_socket_addr(&source).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unparseable UDP source address",
-        )
-    })?;
-    Ok((received as usize, source, control_ecn(&msg) == ECN_CE))
-}
-
-/// The ECN codepoint (low two bits) from a recvmsg control buffer: 0
-/// (Not-ECT) when the kernel attached no TOS/TCLASS control message,
-/// which is the answer for sockets without the receive-TOS options.
-fn control_ecn(msg: &libc::msghdr) -> u8 {
-    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
-    while !cmsg.is_null() {
-        // SAFETY: CMSG_FIRSTHDR/NXTHDR only hand back headers inside
-        // the controllen the kernel reported for this message.
-        let (level, kind) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type) };
-        if (level == libc::IPPROTO_IP && kind == libc::IP_TOS)
-            || (level == libc::IPPROTO_IPV6 && kind == libc::IPV6_TCLASS)
-        {
-            // CMSG_ALIGN equivalent: the data starts after the header
-            // padded to a usize boundary (libc has no CMSG_ALIGN fn).
-            let header = std::mem::size_of::<libc::cmsghdr>();
-            let align = std::mem::size_of::<usize>();
-            let needed =
-                header.div_ceil(align) * align + std::mem::size_of::<libc::c_int>();
-            if unsafe { (*cmsg).cmsg_len } >= needed {
-                let data = unsafe { libc::CMSG_DATA(cmsg) };
-                let value = unsafe { std::ptr::read_unaligned(data.cast::<libc::c_int>()) };
-                return (value & 0x03) as u8;
-            }
-        }
-        cmsg = unsafe { libc::CMSG_NXTHDR(msg, cmsg) };
-    }
-    0
-}
-
-fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
-    let base = storage as *const libc::sockaddr_storage;
-    match storage.ss_family as i32 {
-        libc::AF_INET => {
-            // SAFETY: `storage` is a full sockaddr_storage the kernel
-            // filled for this datagram; reading it through the
-            // family-specific layout is in-bounds by construction.
-            let addr = unsafe { &*base.cast::<libc::sockaddr_in>() };
-            Some(SocketAddr::V4(std::net::SocketAddrV4::new(
-                Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
-                u16::from_be(addr.sin_port),
-            )))
-        }
-        libc::AF_INET6 => {
-            let addr = unsafe { &*base.cast::<libc::sockaddr_in6>() };
-            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
-                Ipv6Addr::from(addr.sin6_addr.s6_addr),
-                u16::from_be(addr.sin6_port),
-                addr.sin6_flowinfo,
-                addr.sin6_scope_id,
-            )))
-        }
-        _ => None,
     }
 }
 
@@ -898,10 +797,10 @@ async fn write_tun_packet(
     }
 }
 
-// HYDRA (`crate::hydra`) stream framing would be inserted around the
-// encapsulated datagram produced here, and removed around the packet fed
-// to `decapsulate_packet`, but only for a peer that negotiates HYDRA:
-// stock AmneziaWG peers expect raw AWG datagrams on this path.
+// Peers whose config opts into HYDRA (`crate::hydra`, `Hydra = true` on
+// both ends) take the multiplexed path instead: `encapsulate_hydra`
+// frames the inner packet into the peer's HYDRA stream and encapsulates
+// the resulting HYDRA packets. Stock peers keep the raw path below.
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
     let Some(destination) = Tunn::dst_address(packet) else {
         return Vec::new();
@@ -912,6 +811,9 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
         return Vec::new();
     };
     let peer = &mut state.peers[peer_index];
+    if peer.hydra.is_some() {
+        return encapsulate_hydra(peer, packet, output);
+    }
     let endpoint = peer.endpoint;
     match peer.tunnel.encapsulate(packet, output) {
         TunnResult::WriteToNetwork(packet) => {
@@ -1026,17 +928,13 @@ fn decapsulate_packet(
             TunnResult::WriteToTunnelV4(bytes, source_ip) => {
                 accepted = true;
                 authenticated = true;
-                if source_is_allowed(&peer.allowed_ips, IpAddr::V4(source_ip)) {
-                    tunnel_packets.push(Bytes::copy_from_slice(bytes));
-                }
+                handle_inner_packet(peer, bytes, IpAddr::V4(source_ip), &mut tunnel_packets);
                 break;
             }
             TunnResult::WriteToTunnelV6(bytes, source_ip) => {
                 accepted = true;
                 authenticated = true;
-                if source_is_allowed(&peer.allowed_ips, IpAddr::V6(source_ip)) {
-                    tunnel_packets.push(Bytes::copy_from_slice(bytes));
-                }
+                handle_inner_packet(peer, bytes, IpAddr::V6(source_ip), &mut tunnel_packets);
                 break;
             }
         }
@@ -1050,7 +948,17 @@ fn decapsulate_packet(
         peer.tunnel.reset_udp_window();
         peer.endpoint = Some(source);
     }
+    // HYDRA peers: flush whatever the just-fed datagram triggered (ACKs
+    // for it, armed retransmissions) straight back out instead of
+    // waiting for the next timer tick - duplicate-ACK recovery pace
+    // depends on ACKs leaving promptly.
+    let hydra_packets = if authenticated && peer.hydra.is_some() {
+        pump_hydra_outbound(peer, output)
+    } else {
+        Vec::new()
+    };
     actions.network = network_packets(Some(source), network_from_result);
+    actions.network.extend(hydra_packets);
     actions.tunnel = tunnel_packets;
     actions
 }
@@ -1106,6 +1014,238 @@ fn source_is_allowed(allowed_ips: &[IpPrefix], source: IpAddr) -> bool {
     allowed_ips.iter().any(|prefix| prefix.contains(source))
 }
 
+/// Frame one inner IP packet into the peer's HYDRA stream and pump out
+/// whatever HYDRA packs now. Called from the TUN read loop with the
+/// state lock held.
+fn encapsulate_hydra(peer: &mut PeerRuntime, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
+    let Some(hydra) = peer.hydra.as_mut() else {
+        return Vec::new();
+    };
+    if hydra.outbound.len() + packet.len() + 2 > HYDRA_MAX_OUTBOUND_BACKLOG {
+        return Vec::new();
+    }
+    hydra
+        .outbound
+        .extend_from_slice(&(packet.len() as u16).to_be_bytes());
+    hydra.outbound.extend_from_slice(packet);
+    pump_hydra_outbound(peer, output)
+}
+
+/// Move framed inner packets into HYDRA as credit allows, pack HYDRA
+/// packets, shim-wrap and encapsulate each into a WireGuard datagram.
+/// The HYDRA borrow and the tunnel borrow touch disjoint `PeerRuntime`
+/// fields, so they coexist in this loop.
+fn pump_hydra_outbound(peer: &mut PeerRuntime, output: &mut [u8]) -> Vec<NetworkPacket> {
+    let mut packets = Vec::new();
+    let endpoint = peer.endpoint;
+    let Some(hydra) = peer.hydra.as_mut() else {
+        return packets;
+    };
+    // `write` is all-or-nothing: chunk by the currently sendable room,
+    // and only dequeue what the write accepted.
+    loop {
+        let sendable = hydra
+            .conn
+            .sendable_bytes(hydra.send_stream)
+            .min(hydra.outbound.len());
+        if sendable == 0 {
+            break;
+        }
+        let accepted = {
+            let contiguous = hydra.outbound.make_contiguous();
+            hydra
+                .conn
+                .write(hydra.send_stream, &contiguous[..sendable])
+                .is_ok()
+        };
+        if !accepted {
+            break;
+        }
+        hydra.outbound.drain(..sendable);
+    }
+    loop {
+        let Some(mut hydra_packet) = hydra.conn.next_packet(HYDRA_MAX_PAYLOAD) else {
+            break;
+        };
+        wrap_hydra_packet(hydra.shim_src, &mut hydra_packet);
+        match peer.tunnel.encapsulate(&hydra_packet, output) {
+            TunnResult::WriteToNetwork(bytes) => {
+                let control = is_control_packet(&peer.amnezia, bytes);
+                let packet = Bytes::copy_from_slice(bytes);
+                let mut queued = drain_peer_queue(&mut peer.tunnel);
+                queued.push(packet);
+                packets.extend(network_packets(endpoint, queued));
+                if control {
+                    // No session yet: encapsulate queued the HYDRA
+                    // packet inside the tunnel and answered with a
+                    // handshake instead. Stop feeding further packets -
+                    // HYDRA's retransmission retention resends once the
+                    // session is up (the queued copies arriving early
+                    // are duplicates the receiver dedups by offset).
+                    break;
+                }
+            }
+            TunnResult::Err(_) => break,
+            // encapsulate never yields Done/WriteToTunnel for a data
+            // payload; anything else is treated as consumed, with
+            // HYDRA retransmission covering a real loss.
+            _ => {}
+        }
+    }
+    packets
+}
+
+/// Route one authenticated inner payload from a peer: HYDRA shim packets
+/// go to the peer's HYDRA connection (whose reassembled inner packets
+/// then face the same allowed-IPs source check), everything else
+/// straight to the TUN queue. A HYDRA peer whose config mismatches
+/// (raw peer, HYDRA us) therefore still delivers plain IP packets in
+/// the raw direction instead of black-holing them.
+fn handle_inner_packet(
+    peer: &mut PeerRuntime,
+    bytes: &[u8],
+    source_ip: IpAddr,
+    tunnel_packets: &mut Vec<Bytes>,
+) {
+    if peer.hydra.is_some() {
+        if let Some(hydra_packet) = unwrap_hydra_packet(bytes) {
+            feed_hydra(peer, hydra_packet, tunnel_packets);
+            return;
+        }
+    }
+    if source_is_allowed(&peer.allowed_ips, source_ip) {
+        tunnel_packets.push(Bytes::copy_from_slice(bytes));
+    }
+}
+
+/// Feed one HYDRA packet to the peer's connection and drain every inner
+/// IP packet it completes into `tunnel_packets`. Stream framing makes
+/// desync impossible with a conforming peer; a framing violation drops
+/// the reassembly buffer rather than wedging the peer forever.
+fn feed_hydra(peer: &mut PeerRuntime, hydra_packet: &[u8], tunnel_packets: &mut Vec<Bytes>) {
+    let Some(hydra) = peer.hydra.as_mut() else {
+        return;
+    };
+    if hydra.conn.on_datagram(hydra_packet).is_err() {
+        return;
+    }
+    let recv_stream = hydra.recv_stream;
+    let mut tmp = [0u8; 8192];
+    loop {
+        match hydra.conn.read(recv_stream, &mut tmp) {
+            Ok(0) => break,
+            Ok(read) => hydra.inbound.extend_from_slice(&tmp[..read]),
+            // The peer's send stream does not exist yet (only ACKs for
+            // our sends have arrived so far); nothing to drain.
+            Err(_) => break,
+        }
+    }
+    loop {
+        if hydra.inbound.len() < 2 {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes([hydra.inbound[0], hydra.inbound[1]]));
+        if len < 20 {
+            hydra.inbound.clear();
+            break;
+        }
+        if hydra.inbound.len() < len + 2 {
+            break;
+        }
+        let packet: Vec<u8> = hydra.inbound.drain(..len + 2).collect();
+        if let Some(source) = inner_source_address(&packet[2..]) {
+            if source_is_allowed(&peer.allowed_ips, source) {
+                tunnel_packets.push(Bytes::copy_from_slice(&packet[2..]));
+            }
+        }
+    }
+}
+
+/// The source address of an inner IP packet, for the allowed-IPs check
+/// on packets reassembled from HYDRA streams (awgtun already performed
+/// that check for the outer shim packet, not for these).
+fn inner_source_address(packet: &[u8]) -> Option<IpAddr> {
+    if packet.len() >= 20 && packet[0] >> 4 == 4 {
+        let octets: [u8; 4] = packet[12..16].try_into().ok()?;
+        Some(IpAddr::V4(Ipv4Addr::from(octets)))
+    } else if packet.len() >= 40 && packet[0] >> 4 == 6 {
+        let octets: [u8; 16] = packet[8..24].try_into().ok()?;
+        Some(IpAddr::V6(Ipv6Addr::from(octets)))
+    } else {
+        None
+    }
+}
+
+/// Wrap one HYDRA packet as a minimal IP packet. awgtun's decapsulate
+/// only returns inner payloads that parse as IP (a HYDRA packet whose
+/// first frame-type byte is 0x00 would be read as a keepalive and
+/// dropped), so HYDRA packets ride behind a shim header: correct length
+/// fields, protocol 253 (experimental), an 'HY' magic, and the chosen
+/// representative source. The receiving engine recognizes and strips
+/// it; it never reaches the TUN device. The WireGuard protocol itself
+/// treats inner payloads as opaque - this is purely an awgtun API seam.
+fn wrap_hydra_packet(src: IpAddr, packet: &mut Vec<u8>) {
+    let mut wrapped = Vec::with_capacity(packet.len() + 40);
+    match src {
+        IpAddr::V4(src4) => {
+            let mut header = [0u8; 20];
+            header[0] = 0x45;
+            header[2..4].copy_from_slice(&((packet.len() + 20) as u16).to_be_bytes());
+            header[4] = b'H';
+            header[5] = b'Y';
+            header[8] = 64;
+            header[9] = 253;
+            header[12..16].copy_from_slice(&src4.octets());
+            header[16..20].copy_from_slice(&src4.octets());
+            wrapped.extend_from_slice(&header);
+        }
+        IpAddr::V6(src6) => {
+            let mut header = [0u8; 40];
+            header[0] = 0x60;
+            header[1] = b'H';
+            header[2] = b'Y';
+            header[4..6].copy_from_slice(&(packet.len() as u16).to_be_bytes());
+            header[6] = 253;
+            header[7] = 64;
+            header[8..24].copy_from_slice(&src6.octets());
+            header[24..40].copy_from_slice(&src6.octets());
+            wrapped.extend_from_slice(&header);
+        }
+    }
+    wrapped.append(packet);
+    *packet = wrapped;
+}
+
+/// Inverse of `wrap_hydra_packet`: returns the HYDRA packet inside a
+/// shim packet, or `None` for ordinary inner IP traffic. Colliding with
+/// real traffic needs protocol 253, the 'HY' magic and a
+/// self-consistent length, on a HYDRA-opted peer only.
+fn unwrap_hydra_packet(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() >= 21
+        && bytes[0] == 0x45
+        && bytes[9] == 253
+        && bytes[4] == b'H'
+        && bytes[5] == b'Y'
+    {
+        let total = usize::from(u16::from_be_bytes([bytes[2], bytes[3]]));
+        if total == bytes.len() {
+            return Some(&bytes[20..]);
+        }
+    }
+    if bytes.len() >= 41
+        && bytes[0] >> 4 == 6
+        && bytes[6] == 253
+        && bytes[1] == b'H'
+        && bytes[2] == b'Y'
+    {
+        let payload = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
+        if payload + 40 == bytes.len() {
+            return Some(&bytes[40..]);
+        }
+    }
+    None
+}
+
 fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> bool {
     // `decapsulate` may emit a cookie reply for an unverified packet, and its
     // empty-datagram follow-ups can drain queued outbound handshake inits. Those
@@ -1152,6 +1292,16 @@ fn update_timers(
             let mut queued = drain_peer_queue(&mut peer.tunnel);
             queued.push(packet);
             packets.extend(network_packets(endpoint, queued));
+        }
+        if peer.hydra.is_some() {
+            // HYDRA loss-recovery backstop tick plus a drain pass:
+            // retransmits and ACKs generated since the last pump leave
+            // now, and framed bytes that gained flow-control credit
+            // move into HYDRA. Encapsulation reuses the output buffer.
+            if let Some(hydra) = peer.hydra.as_mut() {
+                hydra.conn.on_timer();
+            }
+            packets.extend(pump_hydra_outbound(peer, output));
         }
     }
 
@@ -1517,6 +1667,7 @@ mod tests {
             allowed_ips: Vec::new(),
             amnezia: config.clone(),
             tunnel: client,
+            hydra: None,
         };
         let mut peer_index_by_key = HashMap::new();
         peer_index_by_key.insert(*peer_public.as_bytes(), 0);
@@ -1547,7 +1698,7 @@ mod tests {
 
     #[test]
     fn ipv4_and_ipv6_sockets_share_the_selected_listen_port() {
-        let ipv4 = bind_udp_socket("0.0.0.0:0".parse().unwrap(), false, false).unwrap();
+        let ipv4 = bind_udp_socket("0.0.0.0:0".parse().unwrap(), false).unwrap();
         let listen_port = ipv4.local_addr().unwrap().port();
         assert_ne!(listen_port, 0);
 
@@ -1557,48 +1708,53 @@ mod tests {
             bind_udp_socket(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
                 false,
-                false,
             )
             .is_err()
         );
 
         if let Ok(ipv6) =
-            bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true, false)
+            bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true)
         {
             assert_eq!(ipv6.local_addr().unwrap().port(), listen_port);
         }
     }
 
-    #[tokio::test]
-    async fn l4s_sockets_tag_ect1_and_report_received_ecn() {
-        let receiver_std =
-            bind_udp_socket("127.0.0.1:0".parse().unwrap(), false, true).unwrap();
-        let receiver_addr = receiver_std.local_addr().unwrap();
-        let receiver = UdpSocket::from_std(receiver_std).unwrap();
-        let sender = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false, true).unwrap();
+    #[test]
+    fn hydra_shim_wraps_and_unwraps_both_families() {
+        // v4 shim: awgtun sees a parseable IPv4 packet of exact length,
+        // the engine recognizes and strips it back to the HYDRA bytes.
+        let src4: IpAddr = "10.0.0.0".parse().unwrap();
+        let mut packet = vec![0x00u8, 0x07, 0xAA];
+        wrap_hydra_packet(src4, &mut packet);
+        assert_eq!(packet[0] >> 4, 4);
+        assert_eq!(unwrap_hydra_packet(&packet).unwrap(), &[0x00, 0x07, 0xAA]);
 
-        // Socket-level tagging reads back as ECT(1) in the TOS byte.
-        let mut tos: libc::c_int = 0;
-        let mut tos_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                sender.as_raw_fd(),
-                libc::IPPROTO_IP,
-                libc::IP_TOS,
-                (&raw mut tos).cast::<libc::c_void>(),
-                &mut tos_len,
-            )
-        };
-        assert_eq!(rc, 0);
-        assert_eq!(tos & 0x03, 2, "ECT(1) tagging");
+        let src6: IpAddr = "fd00::".parse().unwrap();
+        let mut packet6 = vec![0x00u8, 0x07, 0xBB, 0xCC];
+        wrap_hydra_packet(src6, &mut packet6);
+        assert_eq!(packet6[0] >> 4, 6);
+        assert_eq!(unwrap_hydra_packet(&packet6).unwrap(), &[0x00, 0x07, 0xBB, 0xCC]);
 
-        // The tagged datagram round-trips loopback, and the recvmsg path
-        // reports the source with no CE mark (ECT(1) arrived as ECT(1)).
-        sender.send_to(b"ping", receiver_addr).unwrap();
-        let mut buf = [0u8; 64];
-        let (read, source, ce) = recv_datagram_ecn(&receiver, &mut buf).await.unwrap();
-        assert_eq!(&buf[..read], b"ping");
-        assert_eq!(source, sender.local_addr().unwrap());
-        assert!(!ce, "ECT(1) arrived, not a CE mark");
+        // Ordinary IP traffic (no magic) is not mistaken for a shim.
+        let mut plain = vec![0u8; 20];
+        plain[0] = 0x45;
+        plain[9] = 6;
+        assert!(unwrap_hydra_packet(&plain).is_none());
+
+        // inner_source_address reads both families' source fields.
+        let mut v4 = vec![0u8; 20];
+        v4[0] = 0x45;
+        v4[12..16].copy_from_slice(&[10, 1, 2, 3]);
+        assert_eq!(
+            inner_source_address(&v4),
+            Some("10.1.2.3".parse::<IpAddr>().unwrap())
+        );
+        let mut v6 = vec![0u8; 40];
+        v6[0] = 0x60;
+        v6[8..24].copy_from_slice(&"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(
+            inner_source_address(&v6),
+            Some("fd00::1".parse::<IpAddr>().unwrap())
+        );
     }
 }

@@ -48,11 +48,13 @@
 //!
 //! HYDRA is the *multiplexing* layer only - the analogue of what HTTP/3
 //! layering gets from QUIC streams. It deliberately does not implement
-//! QUIC's cryptographic handshake, congestion control, or loss recovery:
-//! in this codebase the surrounding AWG/Noise tunnel already provides peer
-//! authentication and confidentiality for the bytes underneath, and loss
-//! recovery belongs to a retransmission layer that a future integration
-//! must add before running HYDRA over raw UDP to an untrusted network.
+//! QUIC's cryptographic handshake or congestion control: in this codebase
+//! the surrounding AWG/Noise tunnel already provides peer authentication
+//! and confidentiality for the bytes underneath, and Titanium paces the
+//! outer datagrams. Loss recovery HYDRA does implement itself - cumulative
+//! ACKs with duplicate-ACK fast retransmit and a timer backstop - because
+//! a stream's contiguous cursor must be able to pass a lost fragment's
+//! hole; without it one dropped datagram would stall the stream forever.
 //! What HYDRA does guarantee over a reordering, duplicating, lossy
 //! datagram channel is the multiplexing semantics themselves: per-stream
 //! reassembly with no cross-stream head-of-line blocking, bounded receiver
@@ -60,16 +62,16 @@
 //!
 //! ## Engine seam
 //!
-//! This module is intentionally not on the `engine` wire path yet. Stock
-//! AmneziaWG peers expect raw AWG datagrams, and framing them as HYDRA
-//! streams would break interoperability with every existing server. The
-//! integration point for a future HYDRA-negotiating peer is
-//! `engine::encapsulate_packet` / `engine::decapsulate_packet`: feed the
-//! encapsulated AWG datagram (length-prefixed, to keep message boundaries
-//! inside the byte stream) into [`HydraConnection::write`] on a per-peer
-//! stream, pump [`HydraConnection::next_packet`] into the existing UDP
-//! `SocketSet` send path, and run the reverse on receive. Until both ends
-//! negotiate HYDRA, the default raw path is unchanged.
+//! The engine (`engine.rs`) runs HYDRA *inside* the AWG tunnel for peers
+//! whose config sets `Hydra = true` (both ends must agree): inner IP
+//! packets are length-prefixed (to keep message boundaries inside the
+//! byte stream) into a per-peer HYDRA stream via
+//! [`HydraConnection::write`], and the resulting HYDRA packets become
+//! WireGuard inner payloads behind a minimal fake-IP shim - awgtun's
+//! decapsulate only hands back payloads that parse as IP packets. The
+//! surrounding tunnel authenticates and encrypts every HYDRA packet, and
+//! Titanium paces the outer datagrams as usual. Stock peers keep the raw
+//! path unchanged.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -94,6 +96,10 @@ const FRAME_MAX_STREAMS: u64 = 0x05;
 /// Frame type: graceful shutdown. Layout: last stream ID the sender will
 /// process.
 const FRAME_GOAWAY: u64 = 0x06;
+/// Frame type: cumulative stream acknowledgment. Layout: stream ID,
+/// highest contiguous received offset (exclusive): bytes [0, offset) of
+/// the stream are safely held by the receiver. Drives retransmission.
+const FRAME_ACK: u64 = 0x07;
 
 /// Stream IDs are 62-bit values, as in QUIC; the exclusive bound is 2^62.
 const STREAM_ID_LIMIT: u64 = 1 << 62;
@@ -226,6 +232,9 @@ enum ControlFrame {
     ResetStream { stream_id: u64, error_code: u64, final_size: u64 },
     StopSending { stream_id: u64, error_code: u64 },
     GoAway { last_stream_id: u64 },
+    /// Cumulative acknowledgment: bytes [0, offset) of the named stream
+    /// are contiguously held by the receiver.
+    Ack { stream_id: u64, offset: u64 },
 }
 
 /// Per-stream state. The two directions are tracked independently so a
@@ -270,6 +279,24 @@ struct StreamState {
     /// The `MAX_STREAMS` credit this (peer-initiated) stream consumed has
     /// already been returned to the peer.
     credit_returned: bool,
+    /// Sent-but-unacknowledged data segments keyed by start offset, kept
+    /// verbatim so loss recovery can resend any lost range exactly.
+    /// Segments tile the range starting at the ACK watermark.
+    unacked: BTreeMap<u64, Vec<u8>>,
+    /// Highest cumulative offset the peer has ACKed for sending.
+    send_acked: u64,
+    /// A FIN was packed but not yet ACKed; `fin_final_size` is where.
+    fin_unacked: bool,
+    fin_final_size: u64,
+    /// Retransmission cursor: the next offset to resend while a loss
+    /// recovery is pending (`None` when nothing is being resent).
+    retransmit_from: Option<u64>,
+    /// Duplicate ACKs counted at the current watermark; three in a row
+    /// arm fast retransmit, as in RFC 5681 section 3.2.
+    dup_acks: u32,
+    /// Timer ticks since the ACK watermark last progressed while data
+    /// (or a FIN) is unacknowledged; two schedule timer retransmit.
+    ticks_since_ack: u32,
 }
 
 impl StreamState {
@@ -290,6 +317,13 @@ impl StreamState {
             recv_reset: false,
             stop_sent: false,
             credit_returned: false,
+            unacked: BTreeMap::new(),
+            send_acked: 0,
+            fin_unacked: false,
+            fin_final_size: 0,
+            retransmit_from: None,
+            dup_acks: 0,
+            ticks_since_ack: 0,
         }
     }
 
@@ -560,22 +594,7 @@ impl HydraConnection {
                     // Coalesce with an already-pending MAX_DATA, mirroring
                     // queue_max_stream_data: repeated reads between packets
                     // must not stack up redundant control frames.
-                    let mut coalesced = false;
-                    for frame in &mut self.pending_frames {
-                        if let ControlFrame::MaxData {
-                            limit: pending_limit,
-                        } = frame
-                        {
-                            *pending_limit = (*pending_limit).max(new_conn_limit);
-                            coalesced = true;
-                            break;
-                        }
-                    }
-                    if !coalesced {
-                        self.pending_frames.push_back(ControlFrame::MaxData {
-                            limit: new_conn_limit,
-                        });
-                    }
+                    self.queue_max_data(new_conn_limit);
                 }
             }
         }
@@ -622,6 +641,9 @@ impl HydraConnection {
                 .get_mut(&stream_id)
                 .ok_or(HydraError::UnknownStream(stream_id))?;
             stream.send_queue.clear();
+            stream.unacked.clear();
+            stream.retransmit_from = None;
+            stream.fin_unacked = false;
             stream.send_reset = true;
             stream.send_next_offset
         };
@@ -696,6 +718,175 @@ impl HydraConnection {
         }
     }
 
+    /// Apply one cumulative ACK for a stream: drop acknowledged ranges
+    /// from retransmission retention, clear an ACKed FIN, reset the timer
+    /// backstop on progress, and count duplicates toward fast retransmit
+    /// (three duplicate ACKs at the stuck watermark resend from it).
+    /// ACK offsets past everything sent are clamped, not fatal: the peer
+    /// is authenticated by the surrounding tunnel, and a stray ACK must
+    /// not poison the connection.
+    fn on_stream_ack(&mut self, stream_id: u64, offset: u64) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
+            return;
+        };
+        if stream.send_reset || stream.send_stopped {
+            return;
+        }
+        let offset = offset.min(stream.send_next_offset);
+        if offset > stream.send_acked {
+            stream.send_acked = offset;
+            stream.ticks_since_ack = 0;
+            stream.dup_acks = 0;
+            // Drop fully acknowledged segments; trim a straddling one.
+            let drained: Vec<u64> = stream
+                .unacked
+                .iter()
+                .filter(|(start, data)| **start + data.len() as u64 <= offset)
+                .map(|(start, _)| *start)
+                .collect();
+            for key in drained {
+                stream.unacked.remove(&key);
+            }
+            if let Some((&start, _)) = stream.unacked.first_key_value() {
+                if start < offset {
+                    if let Some(mut segment) = stream.unacked.remove(&start) {
+                        let drop = (offset - start) as usize;
+                        if drop < segment.len() {
+                            segment.drain(..drop);
+                            stream.unacked.insert(offset, segment);
+                        }
+                    }
+                }
+            }
+            if stream.fin_unacked && offset >= stream.fin_final_size {
+                stream.fin_unacked = false;
+            }
+            if stream.unacked.is_empty() && !stream.fin_unacked {
+                stream.retransmit_from = None;
+            } else if let Some(cursor) = stream.retransmit_from {
+                if cursor < offset {
+                    stream.retransmit_from = Some(offset);
+                }
+            }
+        } else if offset == stream.send_acked
+            && (!stream.unacked.is_empty() || stream.fin_unacked)
+        {
+            stream.dup_acks = stream.dup_acks.saturating_add(1);
+            if stream.dup_acks >= 3 && stream.retransmit_from.is_none() {
+                stream.retransmit_from = Some(offset);
+                stream.dup_acks = 0;
+            }
+        }
+    }
+
+    /// Timer backstop for loss recovery. The caller owns the cadence (the
+    /// engine calls this on its timer tick, tests call it directly): a
+    /// stream with unacknowledged data or FIN whose ACK watermark made no
+    /// progress for two ticks resends from its oldest unacked offset.
+    /// Duplicate ACKs normally trigger the same recovery sooner; this
+    /// covers tail loss and lost ACKs, where no duplicates ever arrive.
+    pub(crate) fn on_timer(&mut self) {
+        for stream in self.streams.values_mut() {
+            if stream.send_reset || stream.send_stopped {
+                continue;
+            }
+            let oldest_unacked = stream
+                .unacked
+                .first_key_value()
+                .map(|(key, _)| *key)
+                .or_else(|| stream.fin_unacked.then_some(stream.fin_final_size));
+            let Some(oldest) = oldest_unacked else {
+                stream.ticks_since_ack = 0;
+                continue;
+            };
+            stream.ticks_since_ack = stream.ticks_since_ack.saturating_add(1);
+            if stream.ticks_since_ack >= 2 && stream.retransmit_from.is_none() {
+                stream.retransmit_from = Some(oldest);
+                stream.ticks_since_ack = 0;
+            }
+        }
+    }
+
+    /// Bytes the flow-control windows currently allow queueing on a
+    /// stream (0 for unknown or closed streams). `write` is
+    /// all-or-nothing, so callers chunk by this room.
+    pub(crate) fn sendable_bytes(&self, stream_id: u64) -> usize {
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return 0;
+        };
+        if stream.send_reset || stream.send_stopped || stream.fin_pending {
+            return 0;
+        }
+        let stream_room = stream.send_limit.saturating_sub(stream.send_next_offset);
+        let conn_room = self.send_conn_limit.saturating_sub(self.conn_sent_total);
+        usize::try_from(stream_room.min(conn_room)).unwrap_or(usize::MAX)
+    }
+
+    /// Cut one retransmission chunk for a stream with a pending loss
+    /// recovery, advancing its cursor past the returned range. A chunk
+    /// reaching the FIN final size carries the FIN again; when only the
+    /// FIN is unacknowledged the chunk is an empty FIN frame at the final
+    /// offset. Sizing reserves the frame header with the largest varint
+    /// the chunk could need, so the result always fits `remaining`.
+    fn retransmit_chunk(
+        &mut self,
+        stream_id: u64,
+        remaining: usize,
+    ) -> Option<(u64, Vec<u8>, bool)> {
+        let stream = self.streams.get_mut(&stream_id)?;
+        let cursor = stream.retransmit_from?;
+        let budget = remaining
+            .checked_sub(stream_frame_header_len(stream_id, cursor, remaining as u64))?;
+        let mut data: Vec<u8> = Vec::new();
+        let mut pos = cursor;
+        let first_key = stream
+            .unacked
+            .range(..=cursor)
+            .next_back()
+            .map(|(key, _)| *key)
+            .or_else(|| stream.unacked.first_key_value().map(|(key, _)| *key));
+        if let Some(start_key) = first_key {
+            let keys: Vec<u64> = stream
+                .unacked
+                .range(start_key..)
+                .map(|(key, _)| *key)
+                .collect();
+            for key in keys {
+                if data.len() >= budget {
+                    break;
+                }
+                let segment = &stream.unacked[&key];
+                let seg_end = key + segment.len() as u64;
+                if seg_end <= pos {
+                    continue;
+                }
+                let skip = if pos > key { (pos - key) as usize } else { 0 };
+                let take = (segment.len() - skip).min(budget - data.len());
+                data.extend_from_slice(&segment[skip..skip + take]);
+                pos += take as u64;
+            }
+        }
+        let fin = stream.fin_unacked && pos == stream.fin_final_size;
+        if data.is_empty() && !fin {
+            if budget > 0 {
+                // The cursor sits past everything retained: stale state
+                // (e.g. the ACK that would have cleared it was processed
+                // without trimming). Drop it; the timer re-arms if more
+                // loss shows up.
+                stream.retransmit_from = None;
+            }
+            return None;
+        }
+        let sent_end = stream
+            .unacked
+            .last_key_value()
+            .map(|(key, data)| *key + data.len() as u64)
+            .unwrap_or(pos);
+        let complete = pos >= sent_end && (fin || !stream.fin_unacked);
+        stream.retransmit_from = if complete { None } else { Some(pos) };
+        Some((cursor, data, fin))
+    }
+
     /// Pack the next outgoing datagram: pending control frames first, then
     /// at most one data chunk per ready stream, round-robin, up to
     /// `max_payload` bytes. Returns `None` when nothing is waiting to send.
@@ -721,6 +912,24 @@ impl HydraConnection {
                 .pop_front()
                 .expect("control frame presence checked above");
             packet.extend_from_slice(&encode_control_frame(&frame));
+        }
+
+        // Retransmissions outrank new data: a lost range already stalls
+        // the receiver's contiguous cursor, so resending it goes ahead
+        // of fresh bytes. One chunk per affected stream per packet,
+        // mirroring the new-data fairness below.
+        if packet.len() < max_payload {
+            let ids: Vec<u64> = self.streams.keys().copied().collect();
+            for stream_id in ids {
+                let remaining = max_payload.saturating_sub(packet.len());
+                if remaining == 0 {
+                    break;
+                }
+                if let Some((offset, data, fin)) = self.retransmit_chunk(stream_id, remaining) {
+                    encode_stream_frame(&mut packet, stream_id, offset, &data, fin);
+                    self.rr_last_served = Some(stream_id);
+                }
+            }
         }
 
         let mut fin_completed: Vec<u64> = Vec::new();
@@ -779,8 +988,15 @@ impl HydraConnection {
                     None => continue,
                 };
                 let data: Vec<u8> = stream.send_queue.drain(..chunk as usize).collect();
+                // Retain every packed range verbatim until the peer ACKs
+                // it: retransmission resends these exact bytes.
+                if !data.is_empty() {
+                    stream.unacked.insert(front_offset, data.clone());
+                }
                 if fin_included {
                     stream.fin_sent = true;
+                    stream.fin_unacked = true;
+                    stream.fin_final_size = front_offset + chunk;
                     fin_completed.push(stream_id);
                 }
                 self.rr_last_served = Some(stream_id);
@@ -849,6 +1065,9 @@ impl HydraConnection {
                     if let Some(stream) = self.streams.get_mut(&stream_id) {
                         stream.send_stopped = true;
                         stream.send_queue.clear();
+                        stream.unacked.clear();
+                        stream.retransmit_from = None;
+                        stream.fin_unacked = false;
                     }
                     self.maybe_return_credit(stream_id);
                 }
@@ -897,6 +1116,12 @@ impl HydraConnection {
                         Some(previous) => previous.min(last_stream_id),
                         None => last_stream_id,
                     });
+                }
+                FRAME_ACK => {
+                    let stream_id = decode_varint(packet, &mut pos)?;
+                    let offset = decode_varint(packet, &mut pos)?;
+                    self.get_or_create_stream(stream_id)?;
+                    self.on_stream_ack(stream_id, offset);
                 }
                 other => return Err(HydraError::InvalidFrameType(other)),
             }
@@ -992,6 +1217,27 @@ impl HydraConnection {
             stream.recv_high_water = new_high_water;
             insert_buffered(stream, offset, data);
         }
+        // Acknowledge this arrival: the cumulative watermark is the
+        // contiguous end the sender may drop from its retransmission
+        // retention. Queued on every accepted arrival (repeated ACKs at
+        // one watermark are the sender's duplicate-ACK loss signal) - a
+        // retransmitted range therefore re-ACKs, and additionally
+        // re-advertises the current flow limits to heal any window
+        // update that was lost on the wire.
+        let watermark = self
+            .streams
+            .get(&stream_id)
+            .map_or(offset, contiguous_received_end);
+        self.queue_ack(stream_id, watermark);
+        if offset < watermark {
+            let stream_limit = self
+                .streams
+                .get(&stream_id)
+                .map_or(0, |stream| stream.recv_limit);
+            let conn_limit = self.recv_conn_limit;
+            self.queue_max_stream_data(stream_id, stream_limit);
+            self.queue_max_data(conn_limit);
+        }
         self.maybe_return_credit(stream_id);
         Ok(())
     }
@@ -1031,6 +1277,29 @@ impl HydraConnection {
             let limit = self.peer_bidi_limit;
             self.queue_max_streams(false, limit);
         }
+    }
+
+    /// Queue (or refresh) a `MAX_DATA` update, coalescing with an
+    /// already-pending one, mirroring `queue_max_stream_data`.
+    fn queue_max_data(&mut self, limit: u64) {
+        for frame in &mut self.pending_frames {
+            if let ControlFrame::MaxData {
+                limit: pending_limit,
+            } = frame
+            {
+                *pending_limit = (*pending_limit).max(limit);
+                return;
+            }
+        }
+        self.pending_frames.push_back(ControlFrame::MaxData { limit });
+    }
+
+    /// Queue a cumulative ACK for one stream. Deliberately not coalesced:
+    /// repeated ACKs at the same watermark are the sender's duplicate-ACK
+    /// loss signal, and merging them would erase it.
+    fn queue_ack(&mut self, stream_id: u64, offset: u64) {
+        self.pending_frames
+            .push_back(ControlFrame::Ack { stream_id, offset });
     }
 
     fn queue_max_stream_data(&mut self, stream_id: u64, limit: u64) {
@@ -1123,6 +1392,23 @@ fn stream_initiator_is_client(stream_id: u64) -> bool {
 
 fn stream_is_unidirectional(stream_id: u64) -> bool {
     stream_id & 2 != 0
+}
+
+/// The stream's contiguous received end: every byte below it is either
+/// already consumed by the application or buffered without gaps. This is
+/// the watermark cumulative ACKs report and retransmission resumes from.
+fn contiguous_received_end(stream: &StreamState) -> u64 {
+    let mut end = stream.recv_next_offset;
+    for (offset, segment) in &stream.recv_buffered {
+        if *offset == end {
+            end += segment.len() as u64;
+        } else if *offset < end && *offset + segment.len() as u64 > end {
+            end = *offset + segment.len() as u64;
+        } else if *offset > end {
+            break;
+        }
+    }
+    end
 }
 
 /// Insert a received segment into a stream's reassembly buffer, merging it
@@ -1290,6 +1576,14 @@ fn encode_control_frame(frame: &ControlFrame) -> Vec<u8> {
         ControlFrame::GoAway { last_stream_id } => {
             encode_varint(&mut out, FRAME_GOAWAY).expect("static frame type");
             encode_varint(&mut out, last_stream_id).expect("stream ID fits varint");
+        }
+        ControlFrame::Ack {
+            stream_id,
+            offset,
+        } => {
+            encode_varint(&mut out, FRAME_ACK).expect("static frame type");
+            encode_varint(&mut out, stream_id).expect("validated stream ID fits varint");
+            encode_varint(&mut out, offset).expect("ACK offset fits varint");
         }
     }
     out
@@ -1626,6 +1920,9 @@ mod tests {
         // not owe the peer a control frame for every small read.
         let mut buf = [0u8; 8];
         assert_eq!(server.read(stream, &mut buf).unwrap(), 8);
+        // Drain the cumulative ACK for the delivered data first: it is a
+        // pending control frame too, just not a window update.
+        pump_one_way(&mut server, &mut client, 1200);
         assert_eq!(server.stats().pending_control_frames, 0);
 
         // One byte past halfway: the update is queued, and once it lands
@@ -1668,6 +1965,7 @@ mod tests {
         // owed either.
         let mut buf = [0u8; 8];
         assert_eq!(server.read(first, &mut buf).unwrap(), 8);
+        pump_one_way(&mut server, &mut client, 1200);
         assert_eq!(server.stats().pending_control_frames, 0);
 
         // Past halfway (9 of 16 consumed in total): MAX_DATA is queued as
@@ -1920,5 +2218,112 @@ mod tests {
         }
         assert_eq!(reply.as_slice(), b"echo:hello hydra");
         assert!(client.is_eof(stream));
+    }
+
+    #[test]
+    fn timer_retransmit_recovers_a_lost_fragment() {
+        let (mut client, mut server) = pair();
+        let stream = client.open_bidi().unwrap();
+        let data: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        client.write(stream, &data).unwrap();
+        client.finish_send(stream).unwrap();
+
+        // Pack small; the second fragment will be lost on the wire.
+        let mut packets = Vec::new();
+        while let Some(packet) = client.next_packet(64) {
+            packets.push(packet);
+        }
+        assert!(packets.len() > 2);
+        packets.remove(1);
+
+        // Deliver the first fragment and return its ACK (watermark at
+        // the first fragment's end), then deliver everything else
+        // without returning further ACKs: only the timer backstop can
+        // schedule recovery now.
+        server.on_datagram(&packets[0]).unwrap();
+        pump_one_way(&mut server, &mut client, 1200);
+        for packet in &packets[1..] {
+            server.on_datagram(packet).unwrap();
+        }
+        // The hole stalls the contiguous cursor: a prefix is readable,
+        // EOF is not.
+        let partial = read_all(&mut server, stream);
+        assert!(!partial.is_empty() && partial.len() < data.len());
+        assert!(!server.is_eof(stream));
+
+        client.on_timer();
+        client.on_timer();
+        let mut resent = 0usize;
+        while let Some(packet) = client.next_packet(64) {
+            server.on_datagram(&packet).unwrap();
+            resent += 1;
+        }
+        assert!(resent > 0, "timer must schedule a retransmission");
+        assert_eq!(read_all(&mut server, stream), data);
+        assert!(server.is_eof(stream));
+
+        // Everything ACKed: no spurious retransmission stays scheduled.
+        pump_both(&mut client, &mut server, 1200);
+        client.on_timer();
+        client.on_timer();
+        client.on_timer();
+        assert!(client.next_packet(1200).is_none());
+    }
+
+    #[test]
+    fn duplicate_acks_trigger_fast_retransmit_without_the_timer() {
+        let (mut client, mut server) = pair();
+        let stream = client.open_bidi().unwrap();
+        let data: Vec<u8> = (0..300u32).map(|i| (i % 241) as u8).collect();
+        client.write(stream, &data).unwrap();
+        client.finish_send(stream).unwrap();
+
+        let mut packets = Vec::new();
+        while let Some(packet) = client.next_packet(64) {
+            packets.push(packet);
+        }
+        packets.remove(1); // drop the second fragment
+        for packet in &packets {
+            server.on_datagram(packet).unwrap();
+        }
+        // Every fragment past the hole re-ACKs the stuck watermark;
+        // returning those ACKs must arm fast retransmit on its own -
+        // no timer call involved.
+        pump_one_way(&mut server, &mut client, 1200);
+        let mut resent = 0usize;
+        while let Some(packet) = client.next_packet(64) {
+            server.on_datagram(&packet).unwrap();
+            resent += 1;
+        }
+        assert!(resent > 0, "duplicate ACKs must trigger retransmission");
+        assert_eq!(read_all(&mut server, stream), data);
+        assert!(server.is_eof(stream));
+    }
+
+    #[test]
+    fn lost_ack_is_recovered_by_retransmission_and_reack() {
+        let (mut client, mut server) = pair();
+        let stream = client.open_bidi().unwrap();
+        client.write(stream, b"precious cargo").unwrap();
+        client.finish_send(stream).unwrap();
+        pump_one_way(&mut client, &mut server, 1200);
+        assert_eq!(read_all(&mut server, stream), b"precious cargo");
+        assert!(server.is_eof(stream));
+
+        // The ACK (and with it the FIN acknowledgment) is lost: the
+        // receiver's pending ACK packet is simply never delivered.
+        let _lost_ack = server.next_packet(1200);
+        client.on_timer();
+        client.on_timer();
+        let mut resent = 0usize;
+        while let Some(packet) = client.next_packet(1200) {
+            server.on_datagram(&packet).unwrap();
+            resent += 1;
+        }
+        assert!(resent > 0, "unacked FIN must be retransmitted");
+        // The duplicate data re-ACKs; once it lands, nothing is left
+        // unacknowledged on the sender.
+        pump_one_way(&mut server, &mut client, 1200);
+        assert!(client.next_packet(1200).is_none());
     }
 }
