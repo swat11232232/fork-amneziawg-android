@@ -2246,9 +2246,10 @@ mod tests {
             server.on_datagram(packet).unwrap();
         }
         // The hole stalls the contiguous cursor: a prefix is readable,
-        // EOF is not.
-        let partial = read_all(&mut server, stream);
-        assert!(!partial.is_empty() && partial.len() < data.len());
+        // EOF is not. (Reading the prefix consumes it, so the final
+        // assertion accumulates both reads.)
+        let mut received = read_all(&mut server, stream);
+        assert!(!received.is_empty() && received.len() < data.len());
         assert!(!server.is_eof(stream));
 
         client.on_timer();
@@ -2259,7 +2260,8 @@ mod tests {
             resent += 1;
         }
         assert!(resent > 0, "timer must schedule a retransmission");
-        assert_eq!(read_all(&mut server, stream), data);
+        received.extend(read_all(&mut server, stream));
+        assert_eq!(received, data);
         assert!(server.is_eof(stream));
 
         // Everything ACKed: no spurious retransmission stays scheduled.

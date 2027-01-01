@@ -1063,10 +1063,7 @@ fn pump_hydra_outbound(peer: &mut PeerRuntime, output: &mut [u8]) -> Vec<Network
         }
         hydra.outbound.drain(..sendable);
     }
-    loop {
-        let Some(mut hydra_packet) = hydra.conn.next_packet(HYDRA_MAX_PAYLOAD) else {
-            break;
-        };
+    while let Some(mut hydra_packet) = hydra.conn.next_packet(HYDRA_MAX_PAYLOAD) {
         wrap_hydra_packet(hydra.shim_src, &mut hydra_packet);
         match peer.tunnel.encapsulate(&hydra_packet, output) {
             TunnResult::WriteToNetwork(bytes) => {
