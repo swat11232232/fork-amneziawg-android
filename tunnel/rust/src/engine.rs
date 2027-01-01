@@ -1,4 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::{HydraMux, HydraSubmit};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -539,6 +540,14 @@ async fn run_engine(
     let _ = startup.send(Ok(()));
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
+    // HYDRA (HTTP/3-style local stream multiplexing) starts bypassed: every
+    // packet takes the original direct path to awgtun. The timer task arms
+    // it once a handshake completes — the same signal the UI shows as
+    // "connected" — and the TUN producer latches it into the mux. It never
+    // changes the wire format or the config, so existing configs are safe.
+    let hydra = Arc::new(Mutex::new(HydraMux::new()));
+    let hydra_armed = Arc::new(AtomicBool::new(false));
+
     let initial_packets = drain_initial_packets(&state);
     send_network_packets(&sockets, initial_packets).await;
 
@@ -547,7 +556,15 @@ async fn run_engine(
         Arc::clone(&tun),
         Arc::clone(&state),
         sockets.clone(),
+        Arc::clone(&hydra),
+        Arc::clone(&hydra_armed),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
+        BytesMut::with_capacity(MAX_PACKET_SIZE),
+    ));
+    tasks.spawn(hydra_forwarder(
+        Arc::clone(&hydra),
+        Arc::clone(&state),
+        sockets.clone(),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
     tasks.spawn(network_to_tun(
@@ -573,6 +590,7 @@ async fn run_engine(
     tasks.spawn(tunnel_timers(
         Arc::clone(&state),
         sockets.clone(),
+        Arc::clone(&hydra_armed),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
 
@@ -603,21 +621,100 @@ async fn tun_to_network(
     tun: Arc<AsyncFd<OwnedFd>>,
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
+    hydra: Arc<Mutex<HydraMux>>,
+    hydra_armed: Arc<AtomicBool>,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
     input.resize(MAX_PACKET_SIZE, 0);
     output.resize(MAX_PACKET_SIZE, 0);
+    let mut logged_hydra_drop = false;
 
     loop {
         let read = read_tun_packet(&tun, &mut input[..]).await?;
         if read == 0 {
+            // Flush whatever HYDRA has queued before reporting TUN EOF, so
+            // buffered packets are not silently lost on a clean close.
+            loop {
+                let packet = hydra.lock().next_packet();
+                match packet {
+                    Some(packet) => {
+                        forward_tun_packet(&state, &sockets, &packet, &mut output[..]).await;
+                    }
+                    None => break,
+                }
+            }
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        let packets = encapsulate_packet(&state, &input[..read], &mut output[..]);
+        // HYDRA latch: the timer task arms the gate once a handshake is
+        // complete (the UI's green "connected"); the first packet after
+        // that flips the mux from bypass to multiplexing, once, for the
+        // life of this engine run. Locks are never held across forwarding:
+        // the submit block ends (and drops the mux guard) before any await.
+        let submit = {
+            let mut mux = hydra.lock();
+            if !mux.is_enabled() && hydra_armed.load(Ordering::Relaxed) {
+                mux.enable();
+                eprintln!("[awg-rust] HYDRA multiplexer enabled (first handshake complete)");
+            }
+            mux.submit(input[..read].to_vec())
+        };
 
-        send_network_packets(&sockets, packets).await;
+        match submit {
+            HydraSubmit::EmitNow(packet) => {
+                // Bypass (pre-handshake): the original direct path, inline.
+                logged_hydra_drop = false;
+                forward_tun_packet(&state, &sockets, &packet, &mut output[..]).await;
+            }
+            HydraSubmit::Queued => {
+                // The forwarder task wakes on the mux notification and
+                // releases packets by deficit round-robin across streams.
+            }
+            HydraSubmit::Dropped => {
+                if !logged_hydra_drop {
+                    eprintln!(
+                        "[awg-rust] HYDRA dropped a packet: a flow-control window is full"
+                    );
+                    logged_hydra_drop = true;
+                }
+            }
+        }
+    }
+}
+
+/// Encrypt one plaintext packet through awgtun and send the resulting
+/// datagram(s). Shared by the bypass path, the HYDRA forwarder and the
+/// producer's EOF flush.
+async fn forward_tun_packet(
+    state: &Arc<Mutex<EngineState>>,
+    sockets: &SocketSet,
+    packet: &[u8],
+    output: &mut [u8],
+) {
+    let packets = encapsulate_packet(state, packet, output);
+    send_network_packets(sockets, packets).await;
+}
+
+/// Drains HYDRA's fair queue into awgtun for the whole session. While HYDRA
+/// is bypassed (pre-handshake) nothing is ever queued and this simply parks
+/// on the mux notification; engine teardown aborts it like the other tasks.
+async fn hydra_forwarder(
+    hydra: Arc<Mutex<HydraMux>>,
+    state: Arc<Mutex<EngineState>>,
+    sockets: SocketSet,
+    mut output: BytesMut,
+) -> io::Result<()> {
+    output.resize(MAX_PACKET_SIZE, 0);
+    let notify = hydra.lock().notify_handle();
+    loop {
+        let packet = hydra.lock().next_packet();
+        match packet {
+            Some(packet) => {
+                forward_tun_packet(&state, &sockets, &packet, &mut output[..]).await;
+            }
+            None => notify.notified().await,
+        }
     }
 }
 
@@ -691,6 +788,7 @@ async fn network_to_tun(
 async fn tunnel_timers(
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
+    hydra_armed: Arc<AtomicBool>,
     mut output: BytesMut,
 ) -> io::Result<()> {
     output.resize(MAX_PACKET_SIZE, 0);
@@ -703,6 +801,16 @@ async fn tunnel_timers(
         sockets.titanium.tick(now);
         let packets = update_timers(&state, &sockets, &mut output[..]);
         send_network_packets(&sockets, packets).await;
+
+        // Arm HYDRA on the same signal the UI shows as connected: some peer
+        // has a completed handshake (stats reports a handshake age). The
+        // TUN producer latches it into the mux on its next packet; until
+        // then packets bypass the queue exactly as before. One-way latch:
+        // a later rekey does not disarm it, and an engine restart re-arms
+        // from scratch with a fresh mux.
+        if !hydra_armed.load(Ordering::Relaxed) && any_handshake_complete(&state) {
+            hydra_armed.store(true, Ordering::Relaxed);
+        }
 
         // Titanium's feedback is the lock-free feed update_timers just
         // published: reading it costs a handful of atomic loads in this same
@@ -988,6 +1096,16 @@ fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> 
                 Some(COOKIE_REPLY_SIZE) | Some(HANDSHAKE_INIT_SIZE)
             )
         })
+}
+
+/// True when any peer reports a completed handshake — the condition the
+/// Android UI reflects as "connected" (a non-zero last-handshake time).
+fn any_handshake_complete(state: &Arc<Mutex<EngineState>>) -> bool {
+    state
+        .lock()
+        .peers
+        .iter()
+        .any(|peer| peer.tunnel.stats().0.is_some())
 }
 
 fn update_timers(

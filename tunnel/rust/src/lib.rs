@@ -2,6 +2,7 @@
 
 mod config;
 mod engine;
+mod hydra;
 mod jni;
 mod key;
 mod pacing;
