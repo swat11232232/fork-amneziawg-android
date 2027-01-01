@@ -39,6 +39,18 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+// HYDRA capability probing. The first probe is immediate, the backoff is
+// bounded, and it repeats slowly forever so a peer that gains HYDRA later is
+// still promoted. Every probe is an ordinary authenticated data datagram whose
+// envelope nothing depends on, so a stock AmneziaWG peer simply discards it.
+const HYDRA_PROBE_BACKOFF_MS: [u64; 4] = [500, 1_500, 4_000, 10_000];
+const HYDRA_PROBE_REPEAT: Duration = Duration::from_secs(30);
+// A confirmed peer is pinged when it has been quiet, so the capability evidence
+// stays fresh without a keepalive on every tick ...
+const HYDRA_CAPABILITY_PING: Duration = Duration::from_secs(10);
+// ... and demoted to plain traffic when it stops answering in HYDRA at all,
+// which is what a peer restarted as a stock server looks like.
+const HYDRA_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -51,22 +63,100 @@ struct PeerRuntime {
     hydra: Option<PeerHydra>,
 }
 
-/// Per-peer HYDRA state: the multiplexer plus the table that maps an inner
-/// flow's 5-tuple to the stream it was assigned.
+/// Per-peer HYDRA state: the multiplexer, the flow table that maps an inner
+/// flow's 5-tuple to its stream, and the capability state machine.
 struct PeerHydra {
     mux: Mux,
     flows: HashMap<hydra::FlowKey, u64>,
     /// Reused datagram buffer, so framing a packet does not allocate.
     scratch: Vec<u8>,
+    role: hydra::Role,
+    settings: HydraSettings,
+    mode: hydra::Mode,
+    /// Set only when an envelope has arrived **from** this peer. WireGuard has
+    /// no negotiation and silently drops what it does not understand, so the
+    /// peer's own envelope is the only evidence of capability there is.
+    confirmed: bool,
+    probes: u32,
+    next_probe_at: Instant,
+    last_ping_at: Instant,
+    last_envelope_at: Instant,
 }
 
 impl PeerHydra {
-    fn new(role: hydra::Role, settings: HydraSettings) -> Self {
+    fn new(role: hydra::Role, mode: hydra::Mode, settings: HydraSettings, now: Instant) -> Self {
         Self {
             mux: Mux::new(role, settings),
             flows: HashMap::new(),
             scratch: Vec::new(),
+            role,
+            settings,
+            mode,
+            confirmed: false,
+            probes: 0,
+            next_probe_at: now,
+            last_ping_at: now,
+            last_envelope_at: now,
         }
+    }
+
+    /// True when this peer's traffic goes through the multiplexer.
+    ///
+    /// In auto mode that requires proof from the peer; until then the peer is
+    /// on the plain data path, which is what keeps a stock server working.
+    fn active(&self) -> bool {
+        self.confirmed || self.mode == hydra::Mode::Always
+    }
+
+    /// The peer sent an envelope: capability proven, and the evidence refreshed.
+    fn confirm(&mut self, now: Instant) {
+        self.confirmed = true;
+        self.last_envelope_at = now;
+    }
+
+    /// Advance the capability state machine: probe an unconfirmed peer, ping a
+    /// quiet confirmed one, and demote a confirmed peer that went silent.
+    fn tick(&mut self, now: Instant) -> bool {
+        if self.mode == hydra::Mode::Always {
+            return false;
+        }
+        if self.confirmed {
+            if now.duration_since(self.last_envelope_at) >= HYDRA_CAPABILITY_TIMEOUT {
+                // The peer no longer answers in HYDRA. Fall back to the plain
+                // path immediately and start probing again, so a restart as a
+                // stock server heals instead of black-holing traffic.
+                self.confirmed = false;
+                self.probes = 0;
+                self.last_ping_at = now;
+                self.next_probe_at = now;
+                // The peer forgot every stream when it went away, so the
+                // multiplexer starts from scratch: reusing stream IDs and
+                // offsets against a peer that restarted would look like
+                // duplicates to it and silently drop our bytes.
+                self.flows.clear();
+                let mux = Mux::new(self.role, self.settings);
+                self.mux = mux;
+                return false;
+            }
+            if now.duration_since(self.last_ping_at) >= HYDRA_CAPABILITY_PING {
+                self.mux.send_ping();
+                self.last_ping_at = now;
+                return true;
+            }
+            return false;
+        }
+        if now < self.next_probe_at {
+            return false;
+        }
+        self.mux.send_ping();
+        self.probes = self.probes.saturating_add(1);
+        let backoff = HYDRA_PROBE_BACKOFF_MS
+            .get(self.probes.saturating_sub(1) as usize)
+            .map(|millis| Duration::from_millis(*millis))
+            .unwrap_or(HYDRA_PROBE_REPEAT);
+        self.next_probe_at = now + backoff;
+        self.last_ping_at = now;
+        true
     }
 
     /// Assign one inner IP packet to its flow's stream and queue it there.
@@ -163,7 +253,7 @@ impl EngineRecord {
         let rate_limiter = Arc::new(RateLimiter::new(&local_public_key, HANDSHAKE_RATE_LIMIT));
         let interface_amnezia = parsed.amnezia.clone();
         // Copy out before `parsed.peers` is consumed below.
-        let hydra_settings = parsed.hydra;
+        let hydra_config = parsed.hydra;
         let mut used_indices = HashSet::with_capacity(parsed.peers.len());
         let mut peers = Vec::with_capacity(parsed.peers.len());
         let mut routes = Vec::new();
@@ -206,8 +296,14 @@ impl EngineRecord {
                 tunnel,
                 // An Android tunnel is the client half: it opens 0, 4, 8, …
                 // and treats the peer's odd IDs as its own.
-                hydra: hydra_settings
-                    .map(|settings| PeerHydra::new(hydra::Role::Client, settings)),
+                hydra: hydra_config.map(|config| {
+                    PeerHydra::new(
+                        hydra::Role::Client,
+                        config.mode,
+                        config.settings,
+                        Instant::now(),
+                    )
+                }),
             });
         }
 
@@ -797,32 +893,46 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
     let PeerRuntime { tunnel, hydra, .. } = peer;
     let mut packets = Vec::new();
 
-    match hydra {
-        // No multiplexer: the payload goes to awgtun untouched, exactly as
-        // every configuration without `hydra=on` expects.
-        None => seal_and_queue(tunnel, packet, output, endpoint, &mut packets),
-        Some(hydra) => {
-            let passthrough = match hydra.push_packet(packet) {
-                SendOutcome::Queued => false,
-                SendOutcome::Passthrough => true,
-                // Backpressure: dropping is correct for IP traffic, whose own
-                // transport retransmits, and it keeps the queue bounded.
-                SendOutcome::Dropped => return packets,
-            };
-            let mut datagrams = Vec::new();
-            hydra.drain_datagrams(&mut datagrams);
-            if passthrough {
-                // Oversized packet or exhausted stream budget: send it as a
-                // plain payload so the peer still receives it.
-                seal_and_queue(tunnel, packet, output, endpoint, &mut packets);
-            }
-            for datagram in datagrams {
-                seal_and_queue(tunnel, &datagram, output, endpoint, &mut packets);
-            }
+    match hydra.as_mut() {
+        Some(hydra) if hydra.active() => {
+            hydra_encapsulate(hydra, tunnel, packet, output, endpoint, &mut packets)
         }
+        // Multiplexer disabled, or an auto-mode peer that has not proven it
+        // speaks HYDRA yet: the payload goes to awgtun untouched, byte for byte
+        // what the engine sent before HYDRA existed.
+        _ => seal_and_queue(tunnel, packet, output, endpoint, &mut packets),
     }
 
     packets
+}
+
+/// Frame one inner packet through the multiplexer and seal everything it
+/// produced, in scheduling order.
+fn hydra_encapsulate(
+    hydra: &mut PeerHydra,
+    tunnel: &mut Tunn,
+    packet: &[u8],
+    output: &mut [u8],
+    endpoint: Option<SocketAddr>,
+    packets: &mut Vec<NetworkPacket>,
+) {
+    let passthrough = match hydra.push_packet(packet) {
+        SendOutcome::Queued => false,
+        SendOutcome::Passthrough => true,
+        // Backpressure: dropping is correct for IP traffic, whose own transport
+        // retransmits, and it keeps the queue bounded.
+        SendOutcome::Dropped => return,
+    };
+    let mut datagrams = Vec::new();
+    hydra.drain_datagrams(&mut datagrams);
+    if passthrough {
+        // Oversized packet or exhausted stream budget: send it as a plain
+        // payload so the peer still receives it.
+        seal_and_queue(tunnel, packet, output, endpoint, packets);
+    }
+    for datagram in datagrams {
+        seal_and_queue(tunnel, &datagram, output, endpoint, packets);
+    }
 }
 
 /// Encapsulate one payload and append everything awgtun produced for it,
@@ -850,6 +960,9 @@ fn seal_and_queue(
 fn hydra_inbound(hydra: Option<&mut PeerHydra>, payload: &[u8]) -> Option<Vec<Bytes>> {
     let hydra = hydra?;
     let frames = hydra::frames_region(payload)?;
+    // An envelope arrived from this peer inside an authenticated datagram:
+    // that, and only that, is proof the peer speaks HYDRA.
+    hydra.confirm(Instant::now());
     let mut received = Vec::new();
     if hydra.mux.receive(frames, &mut received).is_err() {
         // A malformed envelope costs this datagram, not the tunnel.
@@ -1120,13 +1233,18 @@ fn update_timers(
 
         // HYDRA data that was blocked on flow control, or that did not fit the
         // datagram it was queued for, drains on the timer tick.
-        if peer.hydra.as_ref().is_some_and(|hydra| hydra.mux.has_pending()) {
+        {
             let PeerRuntime { tunnel, hydra, .. } = peer;
             if let Some(hydra) = hydra.as_mut() {
-                let mut datagrams = Vec::new();
-                hydra.drain_datagrams(&mut datagrams);
-                for datagram in datagrams {
-                    seal_and_queue(tunnel, &datagram, output, endpoint, &mut packets);
+                let probed = hydra.tick(Instant::now());
+                // Never put HYDRA on the wire for an auto-mode peer that has
+                // not answered in HYDRA, except for the probe itself.
+                if (probed || hydra.active()) && hydra.mux.has_pending() {
+                    let mut datagrams = Vec::new();
+                    hydra.drain_datagrams(&mut datagrams);
+                    for datagram in datagrams {
+                        seal_and_queue(tunnel, &datagram, output, endpoint, &mut packets);
+                    }
                 }
             }
         }
@@ -1522,8 +1640,11 @@ mod tests {
     #[test]
     fn hydra_envelopes_carry_inner_packets_between_two_endpoints() {
         let settings = HydraSettings::new(128, 1 << 20, 1 << 18, 1200);
-        let mut client = PeerHydra::new(hydra::Role::Client, settings);
-        let mut server = PeerHydra::new(hydra::Role::Server, settings);
+        let now = Instant::now();
+        let mut client =
+            PeerHydra::new(hydra::Role::Client, hydra::Mode::Always, settings, now);
+        let mut server =
+            PeerHydra::new(hydra::Role::Server, hydra::Mode::Always, settings, now);
 
         let mut packet = vec![0u8; 20 + 8 + 32];
         let total = packet.len() as u16;
@@ -1584,8 +1705,130 @@ mod tests {
         assert!(hydra::frames_region(&packet).is_none());
 
         let settings = HydraSettings::new(64, 1 << 20, 1 << 18, 1200);
-        let mut peer = PeerHydra::new(hydra::Role::Client, settings);
+        let mut peer = PeerHydra::new(
+            hydra::Role::Client,
+            hydra::Mode::Auto,
+            settings,
+            Instant::now(),
+        );
         assert!(hydra_inbound(Some(&mut peer), &packet).is_none());
+        assert!(!peer.active(), "a plain payload is not proof of capability");
+    }
+
+    fn udp_probe_packet(source: [u8; 4], destination: [u8; 4]) -> Vec<u8> {
+        let mut packet = vec![0u8; 20 + 8 + 16];
+        let total = packet.len() as u16;
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&total.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&5353u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&5353u16.to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn auto_mode_starts_on_the_plain_path_and_probes_once() {
+        let now = Instant::now();
+        let settings = HydraSettings::new(64, 1 << 20, 1 << 18, 1200);
+        let mut peer =
+            PeerHydra::new(hydra::Role::Client, hydra::Mode::Auto, settings, now);
+        // `encapsulate_packet` only frames traffic for a peer that is
+        // `active()`, so until the peer answers, packets take the untouched
+        // plain path even though the multiplexer itself would accept them.
+        assert!(!peer.active(), "auto mode starts on the plain data path");
+
+        // The first probe is due at once and is a single envelope.
+        assert!(peer.tick(now), "the first probe is due immediately");
+        let mut datagrams = Vec::new();
+        peer.drain_datagrams(&mut datagrams);
+        assert_eq!(datagrams.len(), 1);
+        assert!(hydra::frames_region(&datagrams[0]).is_some());
+
+        // The next probe waits for the backoff, and the peer stays plain.
+        assert!(!peer.tick(now), "the backoff has not elapsed");
+        assert!(!peer.active());
+    }
+
+    #[test]
+    fn a_peer_is_promoted_only_after_it_answers_in_hydra() {
+        let now = Instant::now();
+        let settings = HydraSettings::new(64, 1 << 20, 1 << 18, 1200);
+        let mut client =
+            PeerHydra::new(hydra::Role::Client, hydra::Mode::Auto, settings, now);
+        let mut server =
+            PeerHydra::new(hydra::Role::Server, hydra::Mode::Auto, settings, now);
+
+        assert!(client.tick(now));
+        let mut probe = Vec::new();
+        client.drain_datagrams(&mut probe);
+        assert!(!probe.is_empty());
+
+        let mut inner = Vec::new();
+        for datagram in probe {
+            if let Some(packets) = hydra_inbound(Some(&mut server), &datagram) {
+                inner.extend(packets);
+            }
+        }
+        assert!(inner.is_empty(), "a PING carries no inner packet");
+        assert!(server.mux.has_pending(), "HYDRA answers the PING");
+
+        let mut replies = Vec::new();
+        server.drain_datagrams(&mut replies);
+        assert!(!replies.is_empty());
+        assert!(
+            !client.active(),
+            "the peer has not been heard from yet, so it stays plain"
+        );
+
+        for datagram in replies {
+            assert!(hydra_inbound(Some(&mut client), &datagram).is_some());
+        }
+        assert!(client.active(), "the peer's own envelope proves capability");
+        assert_eq!(
+            client.push_packet(&udp_probe_packet([10, 0, 0, 1], [10, 0, 0, 2])),
+            SendOutcome::Queued,
+            "a confirmed peer is multiplexed"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_peer_is_pinged_and_then_demoted_when_it_goes_silent() {
+        let now = Instant::now();
+        let settings = HydraSettings::new(64, 1 << 20, 1 << 18, 1200);
+        let mut peer =
+            PeerHydra::new(hydra::Role::Client, hydra::Mode::Auto, settings, now);
+        peer.confirm(now);
+        assert!(peer.active());
+
+        // Quiet but recent evidence: nothing to send yet.
+        assert!(!peer.tick(now));
+        // After the capability ping interval the peer is pinged.
+        assert!(peer.tick(now + HYDRA_CAPABILITY_PING));
+
+        // With no envelope in answer, the peer is demoted to the plain path
+        // instead of black-holing the tunnel.
+        assert!(!peer.tick(now + HYDRA_CAPABILITY_TIMEOUT + Duration::from_secs(1)));
+        assert!(!peer.active());
+        assert!(peer.flows.is_empty(), "stream state is reset on demotion");
+        assert!(!peer.mux.has_pending(), "a demoted peer queues nothing");
+        // ... and it starts probing again, immediately.
+        assert!(peer.tick(now + HYDRA_CAPABILITY_TIMEOUT + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn always_mode_multiplexes_without_any_probe() {
+        let now = Instant::now();
+        let settings = HydraSettings::new(64, 1 << 20, 1 << 18, 1200);
+        let mut peer =
+            PeerHydra::new(hydra::Role::Client, hydra::Mode::Always, settings, now);
+        assert!(peer.active());
+        assert!(!peer.tick(now), "always mode does not probe");
+        assert_eq!(
+            peer.push_packet(&udp_probe_packet([10, 0, 0, 1], [10, 0, 0, 2])),
+            SendOutcome::Queued
+        );
     }
 
     #[test]

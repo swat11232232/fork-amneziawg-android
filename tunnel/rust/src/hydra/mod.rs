@@ -34,17 +34,34 @@
 //!
 //! # Compatibility
 //!
-//! HYDRA is **off unless the configuration enables it** (`hydra=on`). With it
-//! off nothing in this module runs and the bytes on the wire are exactly the
-//! AmneziaWG bytes the engine produced before. Enabling it does not change the
-//! userspace configuration syntax either: every HYDRA setting is a new optional
-//! interface key, unknown keys are still rejected, and an existing config
-//! parses to the same engine state it did before.
+//! HYDRA frames are not AmneziaWG: the remote endpoint has to speak HYDRA too,
+//! and WireGuard has no in-band negotiation at all — a peer that does not
+//! understand a payload drops it **silently**, with no error, no ICMP and no
+//! reset. That single property decides how HYDRA is enabled:
 //!
-//! HYDRA frames are not AmneziaWG: the remote endpoint has to speak HYDRA as
-//! well. A stock AmneziaWG/WireGuard server will drop them, which is why this
-//! is opt-in and why the receive path still accepts plain IP payloads — an
-//! endpoint that stops sending envelopes is demultiplexed as an ordinary peer.
+//! * **Auto (the default).** A peer starts on the plain AmneziaWG data path,
+//!   byte for byte what the engine sent before HYDRA existed. The engine sends
+//!   a small probe envelope (a `PING` in a valid, authenticated datagram) with
+//!   a bounded backoff; that datagram is harmless to a stock peer — the
+//!   envelope is a valid IP header around an unknown protocol, so it reaches
+//!   the receiver's TUN and is discarded there like any other unroutable
+//!   packet, and nothing depends on it. The peer is only promoted to HYDRA
+//!   once an envelope arrives **from** it — capability is read from the peer's
+//!   actual reply, never assumed from our own ability to send. A stock peer therefore
+//!   never sees HYDRA traffic that matters and keeps working unchanged.
+//! * **Always (`hydra=on`).** For a remote that is known to speak HYDRA: skip
+//!   the probe and envelope the peer's traffic immediately.
+//! * **Off (`hydra=off`).** Nothing in this module runs.
+//!
+//! The state is cached per peer for the life of the tunnel. A confirmed peer is
+//! demoted back to plain traffic if it stops answering in HYDRA — the engine
+//! pings an idle confirmed peer and re-probes after a timeout — so a peer that
+//! is restarted as a stock AmneziaWG server heals instead of black-holing.
+//!
+//! Enabling HYDRA does not change the userspace configuration syntax either:
+//! every HYDRA setting is an optional interface key, unknown keys are still
+//! rejected, and a configuration that does not mention HYDRA parses to the same
+//! engine state it did before (auto mode with the documented defaults).
 //!
 //! # Wire format
 //!
@@ -52,7 +69,7 @@
 //!
 //! ```text
 //! 0    1    2..4      4..6   8    9      12..20     20..
-//! 0x45 0x00 total_len "HY"  0x40 0xfd   0,0,0,0     frames
+//! 0x45 ver  total_len "HY"  0x40 0xfd   0,0,0,0     frames
 //! ```
 //!
 //! The 20-byte prefix exists because the awgtun payload validator only hands a
@@ -82,6 +99,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub(crate) const ENVELOPE_HEADER_LEN: usize = 20;
 /// Version/IHL byte of the envelope: IPv4, five 32-bit words of header.
 pub(crate) const ENVELOPE_VERSION_IHL: u8 = 0x45;
+/// HYDRA envelope version, carried in the envelope's TOS byte.
+///
+/// A future revision bumps it, and an endpoint that meets an envelope it does
+/// not recognise treats the payload as ordinary IP traffic instead of parsing
+/// frames it may not understand.
+pub(crate) const ENVELOPE_VERSION: u8 = 1;
 /// Protocol number marking a HYDRA envelope (unassigned by IANA).
 pub(crate) const ENVELOPE_PROTOCOL: u8 = 0xfd;
 /// Identification field carrying `"HY"` as the envelope magic.
@@ -113,6 +136,21 @@ impl Role {
         let opened_by_client = stream_id & 0x1 == 0;
         matches!(self, Role::Client) == opened_by_client
     }
+}
+
+/// How aggressively a peer's traffic is multiplexed.
+///
+/// This is the per-peer half of the `hydra` configuration key; the capability
+/// state itself lives in the engine, which is the only place that can see the
+/// peer's replies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Start on the plain data path and promote the peer to HYDRA only after it
+    /// answers in HYDRA. Safe with any remote; this is the default.
+    Auto,
+    /// Envelope immediately. Only correct when the remote is known to speak
+    /// HYDRA, because a stock peer silently drops every envelope it receives.
+    Always,
 }
 
 /// Scheduling class of a stream, derived from the flow it carries.
@@ -375,6 +413,7 @@ pub(crate) fn ip_source(packet: &[u8]) -> Option<IpAddr> {
 pub(crate) fn frames_region(payload: &[u8]) -> Option<&[u8]> {
     if payload.len() < ENVELOPE_HEADER_LEN
         || payload[0] != ENVELOPE_VERSION_IHL
+        || payload[1] != ENVELOPE_VERSION
         || payload[4..6] != ENVELOPE_IDENTIFICATION
         || payload[9] != ENVELOPE_PROTOCOL
     {
@@ -400,6 +439,7 @@ pub(crate) fn write_envelope_header(datagram: &mut [u8]) -> bool {
     };
     datagram[..ENVELOPE_HEADER_LEN].fill(0);
     datagram[0] = ENVELOPE_VERSION_IHL;
+    datagram[1] = ENVELOPE_VERSION;
     datagram[2..4].copy_from_slice(&total.to_be_bytes());
     datagram[4..6].copy_from_slice(&ENVELOPE_IDENTIFICATION);
     datagram[8] = ENVELOPE_TTL;
@@ -439,6 +479,10 @@ mod tests {
         let mut wrong_protocol = datagram.clone();
         wrong_protocol[9] = 6;
         assert_eq!(frames_region(&wrong_protocol), None);
+        // An envelope from a future revision is not parsed as this one.
+        let mut future_revision = datagram.clone();
+        future_revision[1] = ENVELOPE_VERSION + 1;
+        assert_eq!(frames_region(&future_revision), None);
         // A total length that does not describe this buffer is rejected.
         let mut lying_length = datagram.clone();
         lying_length[2..4].copy_from_slice(&4096u16.to_be_bytes());

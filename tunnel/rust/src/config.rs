@@ -1,4 +1,4 @@
-use crate::hydra::{Settings as HydraSettings, DEFAULT_DATAGRAM_SIZE};
+use crate::hydra::{Mode as HydraMode, Settings as HydraSettings, DEFAULT_DATAGRAM_SIZE};
 use awgtun::amnezia::{Amnezia3Config, U32Range};
 use awgtun::serialization::KeyBytes;
 use sha3::{Digest, Sha3_256};
@@ -70,15 +70,23 @@ pub(crate) struct PeerConfig {
     pub(crate) keepalive_range: Option<U32Range>,
 }
 
+/// HYDRA settings as the configuration asked for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HydraConfig {
+    pub(crate) settings: HydraSettings,
+    pub(crate) mode: HydraMode,
+}
+
 pub(crate) struct ParsedConfig {
     pub(crate) private_key: [u8; 32],
     pub(crate) listen_port: u16,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
-    /// HYDRA limits when the configuration asked for stream multiplexing.
-    /// `None` — the default, and what every configuration written before HYDRA
-    /// existed produces — leaves the engine on exactly the old data path.
-    pub(crate) hydra: Option<HydraSettings>,
+    /// HYDRA settings for the multiplexer. `Some` in auto mode even when the
+    /// configuration never mentions HYDRA — a peer starts on the plain data
+    /// path and is only promoted once it answers in HYDRA — and `None` only for
+    /// the explicit `hydra=off`, which keeps the engine on exactly the old path.
+    pub(crate) hydra: Option<HydraConfig>,
     /// SHA3-256 of the exact userspace config string this struct was parsed
     /// from. Used as a configuration fingerprint for the active session;
     /// because the input contains key material, only the digest ever leaves
@@ -146,8 +154,9 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     let mut peers = Vec::new();
     let mut seen_public_keys = HashSet::new();
     let mut current_peer: Option<PeerConfig> = None;
-    // HYDRA is opt-in: these stay empty for every pre-HYDRA configuration.
-    let mut hydra_enabled = false;
+    // HYDRA defaults to auto: a configuration that never mentions it still
+    // gets the multiplexer, but only for peers that prove they speak it.
+    let mut hydra_mode: Option<HydraChoice> = None;
     let mut hydra_max_streams: Option<u64> = None;
     let mut hydra_max_data: Option<u64> = None;
     let mut hydra_max_stream_data: Option<u64> = None;
@@ -239,13 +248,11 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                     .map_err(|_| "invalid replace_peers flag".to_owned())?;
             }
             // HYDRA interface keys. They are consumed here and never forwarded
-            // to `Amnezia3Config::parse`, and they are optional: a
-            // configuration that does not mention them parses to the same
-            // engine state as before HYDRA existed.
+            // to `Amnezia3Config::parse`, and all of them are optional: a
+            // configuration written before HYDRA existed gets the default auto
+            // mode, which keeps a stock peer on the old data path.
             "hydra" => {
-                hydra_enabled = value
-                    .parse::<bool>()
-                    .map_err(|_| "invalid hydra flag".to_owned())?;
+                hydra_mode = Some(parse_hydra_choice(value)?);
             }
             "hydra_max_streams" => {
                 hydra_max_streams = Some(parse_hydra_number(&key, value, 1, 4096)?);
@@ -278,31 +285,41 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     let amnezia = Amnezia3Config::parse(interface_amnezia.as_str())
         .map_err(|_| "invalid AmneziaWG interface settings".to_owned())?;
 
-    let hydra = if hydra_enabled {
-        // Default the datagram size to one full-MTU packet plus the envelope
-        // and frame headers, so a maximum-size inner packet still fits in a
-        // single HYDRA datagram instead of falling back to a plain payload.
-        let default_size = usize::try_from(amnezia.mtu)
-            .unwrap_or(usize::from(u16::MAX))
-            .saturating_add(64)
-            .max(DEFAULT_DATAGRAM_SIZE);
-        Some(HydraSettings::new(
-            hydra_max_streams.unwrap_or(256),
-            hydra_max_data.unwrap_or(8 << 20),
-            hydra_max_stream_data.unwrap_or(1 << 20),
-            hydra_datagram_size.unwrap_or(default_size),
-        ))
-    } else {
-        if hydra_max_streams.is_some()
-            || hydra_max_data.is_some()
-            || hydra_max_stream_data.is_some()
-            || hydra_datagram_size.is_some()
-        {
-            // Silently ignoring tuning for a disabled feature is how a tunnel
-            // ends up "configured" and not multiplexed; refuse instead.
-            return Err("HYDRA tuning keys require hydra=on".to_owned());
+    let hydra = match hydra_mode.unwrap_or(HydraChoice::Auto) {
+        HydraChoice::Off => {
+            if hydra_max_streams.is_some()
+                || hydra_max_data.is_some()
+                || hydra_max_stream_data.is_some()
+                || hydra_datagram_size.is_some()
+            {
+                // Silently ignoring tuning for a disabled feature is how a
+                // tunnel ends up "configured" and not multiplexed.
+                return Err("HYDRA tuning keys require hydra to be enabled".to_owned());
+            }
+            None
         }
-        None
+        choice => {
+            // Default the datagram size to one full-MTU packet plus the
+            // envelope and frame headers, so a maximum-size inner packet still
+            // fits in a single HYDRA datagram instead of falling back to a
+            // plain payload.
+            let default_size = usize::try_from(amnezia.mtu)
+                .unwrap_or(usize::from(u16::MAX))
+                .saturating_add(64)
+                .max(DEFAULT_DATAGRAM_SIZE);
+            Some(HydraConfig {
+                settings: HydraSettings::new(
+                    hydra_max_streams.unwrap_or(256),
+                    hydra_max_data.unwrap_or(8 << 20),
+                    hydra_max_stream_data.unwrap_or(1 << 20),
+                    hydra_datagram_size.unwrap_or(default_size),
+                ),
+                mode: match choice {
+                    HydraChoice::Always => HydraMode::Always,
+                    _ => HydraMode::Auto,
+                },
+            })
+        }
     };
 
     Ok(ParsedConfig {
@@ -313,6 +330,29 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
         hydra,
         config_sha3_256: sha3_256(input.as_bytes()),
     })
+}
+
+/// What the `hydra` key asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HydraChoice {
+    Off,
+    Auto,
+    Always,
+}
+
+/// Parse the `hydra` key.
+///
+/// `auto` is the default and the only value that is safe with an unknown
+/// remote; `on` means the remote is known to speak HYDRA, and `off` disables
+/// the multiplexer entirely. The boolean spellings stay accepted because that
+/// is how the key was introduced.
+fn parse_hydra_choice(value: &str) -> Result<HydraChoice, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "off" | "false" | "no" | "0" | "disabled" => Ok(HydraChoice::Off),
+        "auto" | "adaptive" | "default" => Ok(HydraChoice::Auto),
+        "on" | "true" | "yes" | "1" | "always" => Ok(HydraChoice::Always),
+        _ => Err("invalid hydra flag".to_owned()),
+    }
 }
 
 /// Parse one numeric HYDRA setting, rejecting values outside `minimum..=maximum`
@@ -469,18 +509,54 @@ mod tests {
     }
 
     #[test]
-    fn configurations_without_hydra_keys_keep_the_old_engine_state() {
-        // Every configuration written before HYDRA existed lands here, and the
-        // multiplexer must stay completely off for it.
+    fn a_configuration_without_hydra_keys_gets_auto_mode() {
+        // Every configuration written before HYDRA existed lands here. It gets
+        // the multiplexer in auto mode: the peer starts on the plain data path
+        // and is only promoted once it proves it speaks HYDRA, so the bytes on
+        // the wire are unchanged for a stock server.
         let config = format!(
             "private_key={PRIVATE_KEY}\nlisten_port=51820\nmtu=1280\njc=2\nh1=5\nh2=6\n\
              public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n\
              persistent_keepalive_interval=25\n"
         );
         let parsed = parse_userspace_config(&config).expect("valid UAPI settings");
-        assert!(parsed.hydra.is_none());
+        let hydra = parsed.hydra.expect("auto mode is the default");
+        assert_eq!(hydra.mode, HydraMode::Auto);
+        assert_eq!(hydra.settings.max_streams, 256);
+        assert_eq!(hydra.settings.max_data, 8 << 20);
         assert_eq!(parsed.amnezia.mtu, 1280);
         assert_eq!(parsed.peers.len(), 1);
+    }
+
+    #[test]
+    fn hydra_off_disables_the_multiplexer_and_rejects_tuning() {
+        let off = format!(
+            "private_key={PRIVATE_KEY}\nhydra=off\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let parsed = parse_userspace_config(&off).expect("valid UAPI settings");
+        assert!(parsed.hydra.is_none());
+
+        // The boolean spellings of the original key keep working.
+        for value in ["false", "no", "0", "disabled"] {
+            let config = format!(
+                "private_key={PRIVATE_KEY}\nhydra={value}\n\
+                 public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+            );
+            assert!(
+                parse_userspace_config(&config)
+                    .expect("valid UAPI settings")
+                    .hydra
+                    .is_none(),
+                "hydra={value} must disable the multiplexer"
+            );
+        }
+
+        let off_with_tuning = format!(
+            "private_key={PRIVATE_KEY}\nhydra=off\nhydra_max_streams=64\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        assert!(parse_userspace_config(&off_with_tuning).is_err());
     }
 
     #[test]
@@ -492,10 +568,11 @@ mod tests {
         );
         let parsed = parse_userspace_config(&config).expect("valid HYDRA settings");
         let hydra = parsed.hydra.expect("hydra is enabled");
-        assert_eq!(hydra.max_streams, 512);
-        assert_eq!(hydra.max_data, 4_194_304);
-        assert_eq!(hydra.max_stream_data, 262_144);
-        assert_eq!(hydra.datagram_size, 1400);
+        assert_eq!(hydra.mode, HydraMode::Always);
+        assert_eq!(hydra.settings.max_streams, 512);
+        assert_eq!(hydra.settings.max_data, 4_194_304);
+        assert_eq!(hydra.settings.max_stream_data, 262_144);
+        assert_eq!(hydra.settings.datagram_size, 1400);
         // The AmneziaWG parser never sees the HYDRA keys.
         assert_eq!(parsed.amnezia.mtu, 1420);
     }
@@ -509,7 +586,8 @@ mod tests {
         let hydra = parse_userspace_config(&config)
             .expect("valid HYDRA settings")
             .hydra
-            .expect("hydra is enabled");
+            .expect("hydra is enabled")
+            .settings;
         assert_eq!(hydra.datagram_size, 1420 + 64);
         assert_eq!(hydra.max_streams, 256);
 
@@ -521,17 +599,24 @@ mod tests {
         let hydra = parse_userspace_config(&config)
             .expect("valid HYDRA settings")
             .hydra
-            .expect("hydra is enabled");
+            .expect("hydra is enabled")
+            .settings;
         assert!(hydra.datagram_size >= DEFAULT_DATAGRAM_SIZE);
     }
 
     #[test]
-    fn hydra_tuning_without_the_flag_and_out_of_range_values_are_rejected() {
+    fn hydra_tuning_alone_is_accepted_and_out_of_range_values_are_rejected() {
+        // Tuning without a `hydra` key keeps the default auto mode.
         let tuning_only = format!(
             "private_key={PRIVATE_KEY}\nhydra_max_streams=64\n\
              public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
         );
-        assert!(parse_userspace_config(&tuning_only).is_err());
+        let hydra = parse_userspace_config(&tuning_only)
+            .expect("tuning is valid in auto mode")
+            .hydra
+            .expect("auto mode is the default");
+        assert_eq!(hydra.mode, HydraMode::Auto);
+        assert_eq!(hydra.settings.max_streams, 64);
 
         for (key, value) in [
             ("hydra=maybe", "hydra=maybe"),

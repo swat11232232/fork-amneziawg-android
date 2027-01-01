@@ -55,6 +55,12 @@ pub(crate) struct Mux {
     open_order: VecDeque<u64>,
     /// Control frames waiting for space in a datagram.
     pending: VecDeque<Frame>,
+    /// Whether the opening `SETTINGS` frame has gone out. It rides on the first
+    /// datagram actually emitted rather than sitting in the queue from
+    /// construction, so a capability probe carries it too. Should that datagram
+    /// be lost (it is sealed before the handshake has completed), the symmetric
+    /// defaults below are exactly what both ends would have advertised.
+    settings_sent: bool,
     next_local_stream: u64,
     opened_local_streams: u64,
     peer_max_data: u64,
@@ -77,22 +83,14 @@ impl Mux {
     /// lets a tunnel start sending in the first datagram instead of stalling on
     /// a capability exchange; every limit is raised later by the real frames.
     pub(crate) fn new(role: Role, local: Settings) -> Self {
-        let mut pending = VecDeque::new();
-        pending.push_back(Frame::Settings {
-            values: vec![
-                (frame::SETTING_MAX_DATA, local.max_data),
-                (frame::SETTING_MAX_STREAM_DATA, local.max_stream_data),
-                (frame::SETTING_MAX_STREAMS, local.max_streams),
-                (frame::SETTING_DATAGRAM_SIZE, local.datagram_size as u64),
-            ],
-        });
         Self {
             role,
             local,
             streams: HashMap::new(),
             scheduler: VecDeque::new(),
             open_order: VecDeque::new(),
-            pending,
+            pending: VecDeque::new(),
+            settings_sent: false,
             next_local_stream: match role {
                 Role::Client => 0,
                 Role::Server => 1,
@@ -126,6 +124,13 @@ impl Mux {
                 .streams
                 .values()
                 .any(|stream| stream.send.has_pending())
+    }
+
+    /// Queue a `PING`, used by the engine as a capability probe: a peer that
+    /// speaks HYDRA answers with an `ACK`, and a stock peer ignores the
+    /// envelope — which is exactly the signal the engine needs.
+    pub(crate) fn send_ping(&mut self) {
+        self.pending.push_back(Frame::Ping);
     }
 
     /// Number of live streams, for diagnostics and tests.
@@ -208,6 +213,11 @@ impl Mux {
         let limit = self.datagram_size();
         output.clear();
         output.resize(ENVELOPE_HEADER_LEN, 0);
+        if !self.settings_sent {
+            self.settings_sent = true;
+            let values = settings_values(&self.local);
+            self.pending.push_back(Frame::Settings { values });
+        }
         let mut progress = flush_control(&mut self.pending, output, limit);
 
         let Self {
@@ -524,6 +534,16 @@ impl Mux {
             .max(ENVELOPE_HEADER_LEN + 64);
         size.min(u16::MAX as usize)
     }
+}
+
+/// The `SETTINGS` values this endpoint advertises.
+fn settings_values(local: &Settings) -> Vec<(u64, u64)> {
+    vec![
+        (frame::SETTING_MAX_DATA, local.max_data),
+        (frame::SETTING_MAX_STREAM_DATA, local.max_stream_data),
+        (frame::SETTING_MAX_STREAMS, local.max_streams),
+        (frame::SETTING_DATAGRAM_SIZE, local.datagram_size as u64),
+    ]
 }
 
 /// Move as many control frames into the datagram as fit, in order.
