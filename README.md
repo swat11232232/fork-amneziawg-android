@@ -1,5 +1,9 @@
 # ⚠️ Code has been realized with Claude Opus
 
+And by the way, if you have Android Developer Verifier, you can execute on Shevery or Shizuku + aShell this command: pm disable-user --user 0 com.google.android.verifier
+
+If you have Samsung Autoblocker, then execute this too: pm disable-user --user 0 com.samsung.android.rampart
+
 # Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg)
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
