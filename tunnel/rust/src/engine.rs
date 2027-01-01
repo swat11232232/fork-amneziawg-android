@@ -38,6 +38,20 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+/// L4S (RFC 9330/9331) rollout switch for the tunnel sockets and the
+/// Titanium pacer they feed. When on, peer sockets tag datagrams ECT(1)
+/// and ask the kernel to report received ECN fields, and Titanium runs
+/// its CE-responsive scalable law with Classic-AQM fallback detection.
+/// (The CE receive path itself is always active; without the socket
+/// options no control message arrives and the feedback reads as
+/// not-marked.)
+///
+/// Off by default for now: ECT(1) is dropped by a minority of
+/// middleboxes, and per-path probing (mark, and fall back if loss
+/// tracks the marking) is the planned hardening before this becomes
+/// the default. Flipping this one constant turns the whole mechanism
+/// on - see the L4S section in `titanium`.
+const L4S_ENABLED: bool = false;
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -149,6 +163,7 @@ impl EngineRecord {
         let udp4 = bind_udp_socket(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), parsed.listen_port),
             false,
+            L4S_ENABLED,
         )
         .map_err(|_| "unable to open IPv4 UDP socket".to_owned())?;
         let bound_listen_port = udp4
@@ -164,6 +179,7 @@ impl EngineRecord {
         let udp6 = bind_udp_socket(
             SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), bound_listen_port),
             true,
+            L4S_ENABLED,
         )
         .ok();
         if udp6.is_none()
@@ -392,7 +408,25 @@ fn validate_buffer_requirements(config: &Amnezia3Config) -> Result<(), String> {
     Ok(())
 }
 
-fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocket> {
+fn set_socket_int_option(fd: RawFd, level: i32, option: i32, value: i32) -> io::Result<()> {
+    // The fd is borrowed from a live socket for the duration of the call.
+    let result = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            option,
+            (&raw const value).cast::<libc::c_void>(),
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn bind_udp_socket(address: SocketAddr, v6_only: bool, l4s: bool) -> io::Result<StdUdpSocket> {
     let domain = if address.is_ipv4() {
         Domain::IPV4
     } else {
@@ -406,6 +440,23 @@ fn bind_udp_socket(address: SocketAddr, v6_only: bool) -> io::Result<StdUdpSocke
     // turnOn binds the configured listen port.
     if address.is_ipv6() {
         socket.set_only_v6(v6_only)?;
+    }
+    if l4s {
+        // L4S (RFC 9330/9331): tag every datagram ECT(1) in the ECN
+        // field so L4S AQMs give it shallow-queue treatment, and ask
+        // the kernel to report each received datagram's ECN field
+        // (IP_RECVTOS / IPV6_RECVTCLASS, RFC 10055) so Titanium can
+        // react to CE marks. Marking is socket-wide: the tunnel's
+        // datagrams are one traffic class, and Classic paths treat
+        // ECT(1) as plain ECN-capable.
+        let fd = socket.as_raw_fd();
+        if address.is_ipv4() {
+            set_socket_int_option(fd, libc::IPPROTO_IP, libc::IP_TOS, 2)?;
+            set_socket_int_option(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, 1)?;
+        } else {
+            set_socket_int_option(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, 2)?;
+            set_socket_int_option(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1)?;
+        }
     }
     socket.set_nonblocking(true)?;
     socket.bind(&SockAddr::from(address))?;
@@ -518,7 +569,7 @@ async fn run_engine(
         v4: udp4,
         v6: udp6,
         amnezia,
-        titanium: Arc::new(TitaniumPacer::new()),
+        titanium: Arc::new(TitaniumPacer::with_l4s(L4S_ENABLED)),
         pacing_feed,
     };
     let _ = startup.send(Ok(()));
@@ -619,7 +670,7 @@ async fn network_to_tun(
     output.resize(MAX_PACKET_SIZE, 0);
 
     loop {
-        let (read, source) = socket.recv_from(&mut input[..]).await?;
+        let (read, source, ce) = recv_datagram_ecn(&socket, &mut input[..]).await?;
         let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
 
         if !actions.tunnel.is_empty() {
@@ -627,7 +678,12 @@ async fn network_to_tun(
             // the last datagram it handed to the socket for that endpoint to
             // sample the round trip, so RTT feedback no longer waits for the
             // next handshake (which may be minutes away).
-            sockets.titanium.on_inbound(source, Instant::now());
+            let now = Instant::now();
+            sockets.titanium.on_inbound(source, now);
+            // L4S: the kernel's report of this datagram's ECN field rides
+            // along - CE marks are the pacer's primary congestion signal
+            // in L4S mode, and a no-op while it runs Classic.
+            sockets.titanium.on_ecn_datagram(source, ce, now);
         }
 
         send_network_packets(&sockets, actions.network).await;
@@ -658,6 +714,125 @@ async fn tunnel_timers(
         // published: reading it costs a handful of atomic loads in this same
         // task, with no HTTP request, protobuf round trip or task wakeup.
         sockets.titanium.pump(&sockets.pacing_feed, Instant::now());
+    }
+}
+
+/// ECN codepoint for Congestion Experienced (both low bits set).
+const ECN_CE: u8 = 0x03;
+
+/// Receive one datagram with its ECN outcome: whether the received IP
+/// header's ECN field carries CE (RFC 10055), L4S's congestion signal.
+/// `UdpSocket::recv_from` cannot report ancillary data, so this runs raw
+/// `recvmsg` under the socket's readiness guard - the same `try_io`
+/// pattern as the TUN reads, and the loop structure of tokio's own
+/// `UdpSocket::recv`. Without the receive-TOS socket options (set when
+/// L4S is enabled) the kernel attaches no control message and the
+/// outcome reads back as not-marked, which is also the correct answer
+/// on a path without ECN delivery.
+async fn recv_datagram_ecn(
+    socket: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, bool)> {
+    loop {
+        match socket.try_io(tokio::io::Interest::READABLE, |sock| {
+            recvmsg_ecn(sock.as_raw_fd(), buf)
+        }) {
+            Ok(Ok(received)) => return Ok(received),
+            Ok(Err(error))
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::Interrupted =>
+            {
+                socket.readable().await?;
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                // Readiness was lost between the poll and the call; wait
+                // for the next readable edge and retry.
+                socket.readable().await?;
+            }
+        }
+    }
+}
+
+fn recvmsg_ecn(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, SocketAddr, bool)> {
+    // The fd stays owned by the caller's socket for the whole call.
+    let mut source: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+        iov_len: buf.len(),
+    };
+    // One control slot answers the TOS/TCLASS query; the slack keeps
+    // the kernel from truncating the answer if it ever attaches more.
+    let mut control = [0u8; 256];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = (&raw mut source).cast::<libc::c_void>();
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = control.len();
+    let received = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
+    if received < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let source = sockaddr_to_socket_addr(&source).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unparseable UDP source address",
+        )
+    })?;
+    Ok((received as usize, source, control_ecn(&msg) == ECN_CE))
+}
+
+/// The ECN codepoint (low two bits) from a recvmsg control buffer: 0
+/// (Not-ECT) when the kernel attached no TOS/TCLASS control message,
+/// which is the answer for sockets without the receive-TOS options.
+fn control_ecn(msg: &libc::msghdr) -> u8 {
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
+    while !cmsg.is_null() {
+        // SAFETY: CMSG_FIRSTHDR/NXTHDR only hand back headers inside
+        // the controllen the kernel reported for this message.
+        let (level, kind) = unsafe { ((*cmsg).cmsg_level, (*cmsg).cmsg_type) };
+        if (level == libc::IPPROTO_IP && kind == libc::IP_TOS)
+            || (level == libc::IPPROTO_IPV6 && kind == libc::IPV6_TCLASS)
+        {
+            let needed =
+                libc::CMSG_ALIGN(std::mem::size_of::<libc::cmsghdr>())
+                    + std::mem::size_of::<libc::c_int>();
+            if unsafe { (*cmsg).cmsg_len } >= needed {
+                let data = unsafe { libc::CMSG_DATA(cmsg) };
+                let value = unsafe { std::ptr::read_unaligned(data.cast::<libc::c_int>()) };
+                return (value & 0x03) as u8;
+            }
+        }
+        cmsg = unsafe { libc::CMSG_NXTHDR(msg, cmsg) };
+    }
+    0
+}
+
+fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    let base = storage as *const libc::sockaddr_storage;
+    match storage.ss_family as i32 {
+        libc::AF_INET => {
+            // SAFETY: `storage` is a full sockaddr_storage the kernel
+            // filled for this datagram; reading it through the
+            // family-specific layout is in-bounds by construction.
+            let addr = unsafe { &*base.cast::<libc::sockaddr_in>() };
+            Some(SocketAddr::V4(std::net::SocketAddrV4::new(
+                Ipv4Addr::from(addr.sin_addr.s_addr.to_be_bytes()),
+                u16::from_be(addr.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            let addr = unsafe { &*base.cast::<libc::sockaddr_in6>() };
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(addr.sin6_addr.s6_addr),
+                u16::from_be(addr.sin6_port),
+                addr.sin6_flowinfo,
+                addr.sin6_scope_id,
+            )))
+        }
+        _ => None,
     }
 }
 
@@ -1371,7 +1546,7 @@ mod tests {
 
     #[test]
     fn ipv4_and_ipv6_sockets_share_the_selected_listen_port() {
-        let ipv4 = bind_udp_socket("0.0.0.0:0".parse().unwrap(), false).unwrap();
+        let ipv4 = bind_udp_socket("0.0.0.0:0".parse().unwrap(), false, false).unwrap();
         let listen_port = ipv4.local_addr().unwrap().port();
         assert_ne!(listen_port, 0);
 
@@ -1381,12 +1556,48 @@ mod tests {
             bind_udp_socket(
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), listen_port),
                 false,
+                false,
             )
             .is_err()
         );
 
-        if let Ok(ipv6) = bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true) {
+        if let Ok(ipv6) =
+            bind_udp_socket(format!("[::]:{listen_port}").parse().unwrap(), true, false)
+        {
             assert_eq!(ipv6.local_addr().unwrap().port(), listen_port);
         }
+    }
+
+    #[tokio::test]
+    async fn l4s_sockets_tag_ect1_and_report_received_ecn() {
+        let receiver_std =
+            bind_udp_socket("127.0.0.1:0".parse().unwrap(), false, true).unwrap();
+        let receiver_addr = receiver_std.local_addr().unwrap();
+        let receiver = UdpSocket::from_std(receiver_std).unwrap();
+        let sender = bind_udp_socket("127.0.0.1:0".parse().unwrap(), false, true).unwrap();
+
+        // Socket-level tagging reads back as ECT(1) in the TOS byte.
+        let mut tos: libc::c_int = 0;
+        let mut tos_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                sender.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&raw mut tos).cast::<libc::c_void>(),
+                &mut tos_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(tos & 0x03, 2, "ECT(1) tagging");
+
+        // The tagged datagram round-trips loopback, and the recvmsg path
+        // reports the source with no CE mark (ECT(1) arrived as ECT(1)).
+        sender.send_to(b"ping", receiver_addr).unwrap();
+        let mut buf = [0u8; 64];
+        let (read, source, ce) = recv_datagram_ecn(&receiver, &mut buf).await.unwrap();
+        assert_eq!(&buf[..read], b"ping");
+        assert_eq!(source, sender.local_addr().unwrap());
+        assert!(!ce, "ECT(1) arrived, not a CE mark");
     }
 }

@@ -93,6 +93,39 @@
 //! once per round, and the pacer allows a bounded pacing quantum ahead of
 //! schedule so sub-millisecond pacing intervals are not destroyed by timer
 //! wakeup granularity (~1 ms for `tokio::sleep`).
+//!
+//! ## L4S mode (RFC 9330/9331)
+//!
+//! With L4S enabled per endpoint, Titanium runs the scalable-congestion
+//! regime the L4S architecture expects of senders that tag packets
+//! ECT(1): the network marks CE at a very shallow queue (about a
+//! millisecond) instead of dropping, and the sender answers each CE
+//! fraction with an immediate, proportional, smoothed yield rather than
+//! a loss-style collapse. Concretely, in L4S mode:
+//!
+//! - delivered-byte CE fractions feed a DCTCP-style alpha EMA and the
+//!   bottleneck estimate is cut by `alpha / 2` at most once per round
+//!   (the shared backoff gate), so the average recovery time stays at
+//!   half a round whatever the flow rate - the scalability invariant;
+//! - CE during Startup leaves for Drain, like loss does;
+//! - queueing thresholds tighten to L4S-shallow depths (queueing RTT
+//!   backoff and the Startup queueing exit trigger at a few percent of
+//!   RTT inflation instead of 1.25x-2x), because an L4S flow must not
+//!   build the standing queue a Classic flow tolerates;
+//! - packet loss keeps the Classic (Reno-friendly) response, as RFC
+//!   9331 requires of scalable congestion controls beside Classic ones.
+//!
+//! CE arrives as exact per-datagram counts from the engine's recvmsg
+//! ancillary data, not the one-bit-per-RTT feedback Classic ECN was
+//! designed around. And because a Classic ECN AQM sharing a queue marks
+//! at deep-queue thresholds, RFC 9331 also requires monitoring for
+//! exactly that: CE observed while the RTT sits far above the
+//! propagation floor latches L4S off for the endpoint (three strikes),
+//! after which the Classic law and thresholds apply unchanged. The
+//! socket-level ECT(1) tagging itself is the engine's job (it owns the
+//! sockets); Titanium decides whether the endpoints it paces run the
+//! L4S law, and a Classic replacement stays one constructor flag away,
+//! as the RFC requires.
 
 use crate::pacing::{DeltaTracker, PacingFeed};
 use parking_lot::Mutex;
@@ -157,6 +190,30 @@ const STARTUP_QUEUE_ROUNDS: u32 = 2;
 /// per-packet ACK clocking, "RTT back at the floor" is the same
 /// queue-empty observation.
 const DRAIN_RTT_FACTOR: f64 = 1.05;
+/// L4S (RFC 9330/9331): DCTCP-style smoothing gain for the CE fraction.
+/// `ecn_alpha` is an EMA of the marked fraction, updated per observation
+/// window; the rate yield per round is `alpha / 2`, which keeps the
+/// average recovery time at half a round regardless of flow rate - the
+/// scalability invariant Prague/DCTCP are built on.
+const L4S_ALPHA_GAIN: f64 = 1.0 / 16.0;
+/// Datagrams accumulated before an ECN window is applied even mid-round;
+/// the window is also applied at every round rollover, so slow flows
+/// still react within one round.
+const L4S_ECN_FLUSH_DATAGRAMS: u32 = 128;
+/// Queueing headroom in L4S mode: an L4S AQM marks at about a
+/// millisecond of queue, so RTT inflation past this factor plus margin
+/// is already queue an L4S flow must not build.
+const L4S_QUEUEING_RTT_FACTOR: f64 = 1.05;
+const L4S_QUEUEING_RTT_MARGIN: Duration = Duration::from_millis(1);
+/// Startup queueing-exit factor in L4S mode (Classic uses 1.25x).
+const L4S_STARTUP_QUEUEING_RTT_FACTOR: f64 = 1.05;
+/// Classic-AQM detection (RFC 9331): CE marks arriving while the RTT
+/// sits above this factor plus margin over the propagation floor come
+/// from a deep-queue Classic ECN AQM in a shared queue, not an L4S
+/// shallow queue. This many consecutive such windows latch L4S off.
+const L4S_CLASSIC_AQM_RTT_FACTOR: f64 = 1.25;
+const L4S_CLASSIC_AQM_RTT_MARGIN: Duration = Duration::from_millis(5);
+const L4S_CLASSIC_AQM_STRIKES: u32 = 3;
 /// Hard fairness cap on how long any single path may stay in Startup: a path
 /// that never plateaus, or that hides growth behind progressive queueing,
 /// must not ramp forever.
@@ -240,6 +297,23 @@ pub(crate) struct TitaniumController {
     low_rtt_samples: u32,
     /// Consecutive Startup rounds that observed a queueing-level RTT.
     startup_queue_rounds: u32,
+    /// L4S mode (RFC 9330/9331): run the CE-responsive scalable law
+    /// instead of the Classic thresholds. Set by the pacer at peer
+    /// creation; off in the bare controller so unit tests construct
+    /// Classic behaviour by default.
+    l4s_enabled: bool,
+    /// Latched when CE marks arrive at Classic-AQM queueing depths:
+    /// this endpoint's path is not L4S, so the Classic law applies
+    /// permanently (RFC 9331 monitoring requirement).
+    l4s_fallback: bool,
+    /// DCTCP-style EMA of the CE-marked fraction.
+    ecn_alpha: f64,
+    /// CE-marked / total authenticated datagrams accumulated since the
+    /// last applied ECN window.
+    ecn_ce_window: u32,
+    ecn_total_window: u32,
+    /// Consecutive CE windows observed at Classic-AQM queueing depths.
+    ecn_classic_strikes: u32,
     /// When the controller entered Startup, for the fairness duration cap.
     startup_started: Instant,
 }
@@ -270,6 +344,12 @@ impl TitaniumController {
             last_inbound_at: None,
             low_rtt_samples: 0,
             startup_queue_rounds: 0,
+            l4s_enabled: false,
+            l4s_fallback: false,
+            ecn_alpha: 0.0,
+            ecn_ce_window: 0,
+            ecn_total_window: 0,
+            ecn_classic_strikes: 0,
             startup_started: now,
         };
         controller.update_rates();
@@ -356,7 +436,15 @@ impl TitaniumController {
                 // most once per round: RTT samples arrive every timer tick
                 // and each distinct value is "new", so an ungated cut would
                 // compound to the rate floor under a persistent queue.
-                if rtt > minimum * 2 + QUEUEING_RTT_MARGIN && self.backoff_allowed(now) {
+                let queueing_threshold = if self.l4s_active() {
+                    // L4S queues are shallow by design (about a
+                    // millisecond): RTT inflation of a few percent is
+                    // already queue this flow must not build.
+                    minimum * L4S_QUEUEING_RTT_FACTOR + L4S_QUEUEING_RTT_MARGIN
+                } else {
+                    minimum * 2 + QUEUEING_RTT_MARGIN
+                };
+                if rtt > queueing_threshold && self.backoff_allowed(now) {
                     self.scale_bottleneck(0.9, now);
                     self.last_backoff_at = Some(now);
                 }
@@ -533,9 +621,14 @@ impl TitaniumController {
                 // congestion. Two rounds of a standing RTT increase mean the
                 // pipe is already full and the rest of the exponential ramp
                 // would only deepen that queue.
+                let queueing_factor = if self.l4s_active() {
+                    L4S_STARTUP_QUEUEING_RTT_FACTOR
+                } else {
+                    STARTUP_QUEUEING_RTT_FACTOR
+                };
                 let queueing = match (self.last_rtt, self.min_rtt) {
                     (Some(rtt), Some(minimum)) => {
-                        rtt.as_secs_f64() >= minimum.as_secs_f64() * STARTUP_QUEUEING_RTT_FACTOR
+                        rtt.as_secs_f64() >= minimum.as_secs_f64() * queueing_factor
                     }
                     _ => false,
                 };
@@ -568,6 +661,7 @@ impl TitaniumController {
             }
             TitaniumState::ProbeRtt => {}
         }
+        self.apply_ecn_window(now);
         self.last_round_rate = self.bottleneck_bps;
         self.last_round = now;
         self.round_had_delivery = false;
@@ -602,6 +696,84 @@ impl TitaniumController {
         } else {
             delay
         }
+    }
+
+    /// Whether the L4S law is in force for this endpoint: enabled by the
+    /// pacer and not latched off by Classic-AQM detection.
+    fn l4s_active(&self) -> bool {
+        self.l4s_enabled && !self.l4s_fallback
+    }
+
+    /// Record one authenticated inbound datagram's ECN outcome. Windows
+    /// are applied at round rollover (see `tick`) and immediately once
+    /// enough datagrams accumulate, bounding the reaction delay on bulk
+    /// flows well under a round. Inert unless the L4S law is active.
+    pub(crate) fn on_ecn_datagram(&mut self, ce: bool, now: Instant) {
+        if !self.l4s_active() {
+            return;
+        }
+        self.ecn_total_window = self.ecn_total_window.saturating_add(1);
+        if ce {
+            self.ecn_ce_window = self.ecn_ce_window.saturating_add(1);
+        }
+        if self.ecn_total_window >= L4S_ECN_FLUSH_DATAGRAMS {
+            self.apply_ecn_window(now);
+        }
+    }
+
+    /// Fold one accumulated ECN window into the model: DCTCP-style
+    /// alpha smoothing, Classic-AQM fallback detection, the Startup
+    /// exit, and at most one proportional rate cut (the shared
+    /// once-per-round backoff gate with loss and queueing signals).
+    fn apply_ecn_window(&mut self, now: Instant) {
+        let ce = std::mem::take(&mut self.ecn_ce_window);
+        let total = std::mem::take(&mut self.ecn_total_window);
+        if total == 0 || !self.l4s_active() {
+            return;
+        }
+        let fraction = ce as f64 / total as f64;
+        self.ecn_alpha =
+            (1.0 - L4S_ALPHA_GAIN) * self.ecn_alpha + L4S_ALPHA_GAIN * fraction;
+
+        if ce > 0 {
+            // Classic-AQM detection (RFC 9331): CE applied at a queue
+            // holding well more than the L4S shallow target is a
+            // Classic ECN AQM in a shared queue, not L4S service.
+            // Three such windows latch L4S off for this endpoint.
+            let classic_depth = match (self.last_rtt, self.min_rtt) {
+                (Some(rtt), Some(minimum)) => {
+                    rtt.as_secs_f64()
+                        > minimum.as_secs_f64() * L4S_CLASSIC_AQM_RTT_FACTOR
+                            + L4S_CLASSIC_AQM_RTT_MARGIN.as_secs_f64()
+                }
+                _ => false,
+            };
+            if classic_depth {
+                self.ecn_classic_strikes = self.ecn_classic_strikes.saturating_add(1);
+                if self.ecn_classic_strikes >= L4S_CLASSIC_AQM_STRIKES {
+                    self.l4s_fallback = true;
+                    self.ecn_alpha = 0.0;
+                    self.update_rates();
+                    return;
+                }
+            }
+        }
+
+        if self.state == TitaniumState::Startup && ce > 0 {
+            // CE during ramp-up means the queue already reaches the
+            // marking threshold: drain before probing, as with loss.
+            self.state = TitaniumState::Drain;
+        }
+        // Scalable response: one proportional cut per round at most,
+        // sized by the smoothed marked fraction (DCTCP's alpha/2
+        // yield). A gated round still updates alpha, so a persistent
+        // mark fraction keeps yielding every round.
+        if ce > 0 && self.backoff_allowed(now) {
+            let factor = (1.0 - self.ecn_alpha / 2.0).clamp(0.5, 1.0);
+            self.scale_bottleneck(factor, now);
+            self.last_backoff_at = Some(now);
+        }
+        self.update_rates();
     }
 
     /// Whether the most recent RTT sample shows the bottleneck queue has
@@ -734,9 +906,11 @@ struct TitaniumPeer {
 }
 
 impl TitaniumPeer {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, l4s_enabled: bool) -> Self {
+        let mut controller = TitaniumController::new(now);
+        controller.l4s_enabled = l4s_enabled;
         Self {
-            controller: TitaniumController::new(now),
+            controller,
             last_observation: now,
             last_loss: 0.0,
         }
@@ -782,6 +956,10 @@ impl TitaniumPeer {
 /// in-process snapshot into the controllers straight from the timer tick.
 pub(crate) struct TitaniumPacer {
     peers: Mutex<HashMap<SocketAddr, TitaniumPeer>>,
+    /// L4S mode for every controller this pacer creates (RFC 9330/9331).
+    /// Socket-level ECT(1) tagging is the engine's job; this selects
+    /// the CE-responsive control law inside the controllers.
+    l4s_enabled: bool,
     /// Titanium's own delivered/elapsed baseline over the feed. Kept private
     /// so the external RPC view cannot consume the window it sees.
     deltas: Mutex<DeltaTracker>,
@@ -789,9 +967,17 @@ pub(crate) struct TitaniumPacer {
 
 impl TitaniumPacer {
     pub(crate) fn new() -> Self {
+        Self::with_l4s(false)
+    }
+
+    /// Pacer whose per-endpoint controllers run the L4S law when
+    /// `l4s_enabled` is set (see the module docs). `new()` is the
+    /// Classic configuration; the engine picks one for the session.
+    pub(crate) fn with_l4s(l4s_enabled: bool) -> Self {
         Self {
             peers: Mutex::new(HashMap::new()),
             deltas: Mutex::new(DeltaTracker::new()),
+            l4s_enabled,
         }
     }
 
@@ -802,7 +988,7 @@ impl TitaniumPacer {
         let mut peers = self.peers.lock();
         let peer = peers
             .entry(endpoint)
-            .or_insert_with(|| TitaniumPeer::new(now));
+            .or_insert_with(|| TitaniumPeer::new(now, self.l4s_enabled));
         peer.last_observation = now;
         peer.controller.reserve(bytes, now)
     }
@@ -828,6 +1014,19 @@ impl TitaniumPacer {
         if let Some(mut peers) = self.peers.try_lock() {
             if let Some(peer) = peers.get_mut(&endpoint) {
                 peer.controller.on_inbound(now);
+            }
+        }
+    }
+
+    /// Record one authenticated inbound datagram's ECN outcome (CE mark
+    /// or not) for `endpoint`, from the engine's recvmsg ancillary data.
+    /// Same opportunistic try-lock discipline as `on_inbound`: under
+    /// contention this datagram simply contributes no mark to the
+    /// window, which the alpha smoothing absorbs.
+    pub(crate) fn on_ecn_datagram(&self, endpoint: SocketAddr, ce: bool, now: Instant) {
+        if let Some(mut peers) = self.peers.try_lock() {
+            if let Some(peer) = peers.get_mut(&endpoint) {
+                peer.controller.on_ecn_datagram(ce, now);
             }
         }
     }
@@ -873,7 +1072,7 @@ impl TitaniumPacer {
         self.peers
             .lock()
             .entry(endpoint)
-            .or_insert_with(|| TitaniumPeer::new(now))
+            .or_insert_with(|| TitaniumPeer::new(now, self.l4s_enabled))
             .observe(delivered_bytes, elapsed, loss, rtt, now);
     }
 
@@ -1441,6 +1640,124 @@ mod tests {
         controller.tick(now + Duration::from_millis(2));
         assert_eq!(controller.state, TitaniumState::ProbeBw);
         assert_eq!(controller.probe_cycle, 0);
+    }
+
+    #[test]
+    fn l4s_ce_window_cuts_rate_proportionally_once_per_round() {
+        let t0 = Instant::now();
+        let mut controller = TitaniumController::new(t0);
+        controller.l4s_enabled = true;
+        controller.on_delivery(12_500_000, Duration::from_secs(1), None, t0);
+        assert_eq!(controller.bottleneck_bps, 100_000_000);
+
+        // A full window of CE marks flushes on the last datagram: alpha
+        // reaches 1/16 and the yield is alpha/2 = 1/32 of the estimate -
+        // a scalable nudge, not a loss-style collapse. CE during Startup
+        // also leaves for Drain, as loss does.
+        for _ in 0..L4S_ECN_FLUSH_DATAGRAMS {
+            controller.on_ecn_datagram(true, t0);
+        }
+        assert_eq!(controller.state, TitaniumState::Drain);
+        let after_first = controller.bottleneck_bps;
+        assert!(
+            after_first < 100_000_000 && after_first > 90_000_000,
+            "alpha/2 cut, got {after_first}"
+        );
+
+        // Same round: alpha keeps smoothing toward the marked fraction
+        // but the shared backoff gate refuses a second cut.
+        for _ in 0..L4S_ECN_FLUSH_DATAGRAMS {
+            controller.on_ecn_datagram(true, t0 + Duration::from_millis(1));
+        }
+        assert_eq!(controller.bottleneck_bps, after_first);
+        assert!(controller.ecn_alpha > 0.1, "alpha {}", controller.ecn_alpha);
+
+        // Next round the yield applies again, now larger with alpha.
+        for _ in 0..L4S_ECN_FLUSH_DATAGRAMS {
+            controller.on_ecn_datagram(true, t0 + ROUND_DURATION);
+        }
+        assert!(controller.bottleneck_bps < after_first);
+    }
+
+    #[test]
+    fn l4s_partial_ce_fraction_yields_less_than_full_marking() {
+        let t0 = Instant::now();
+        let mut controller = TitaniumController::new(t0);
+        controller.l4s_enabled = true;
+        controller.on_delivery(12_500_000, Duration::from_secs(1), None, t0);
+
+        // Half the datagrams marked: after one window alpha is 1/32 and
+        // the cut is alpha/2 = 1/64 of the estimate.
+        for i in 0..L4S_ECN_FLUSH_DATAGRAMS {
+            controller.on_ecn_datagram(i % 2 == 0, t0);
+        }
+        assert!(
+            controller.bottleneck_bps < 100_000_000 && controller.bottleneck_bps > 97_000_000,
+            "got {}",
+            controller.bottleneck_bps
+        );
+    }
+
+    #[test]
+    fn l4s_disabled_ignores_ce_marks() {
+        let t0 = Instant::now();
+        let mut controller = TitaniumController::new(t0);
+        controller.on_delivery(12_500_000, Duration::from_secs(1), None, t0);
+
+        // Classic configuration: ECN outcomes are not a control input.
+        for _ in 0..L4S_ECN_FLUSH_DATAGRAMS {
+            controller.on_ecn_datagram(true, t0);
+        }
+        assert_eq!(controller.bottleneck_bps, 100_000_000);
+        assert_eq!(controller.state, TitaniumState::Startup);
+        assert_eq!(controller.ecn_alpha, 0.0);
+    }
+
+    #[test]
+    fn l4s_falls_back_when_ce_arrives_at_classic_queue_depth() {
+        let t0 = Instant::now();
+        let mut controller = TitaniumController::new(t0);
+        controller.l4s_enabled = true;
+        controller.min_rtt = Some(Duration::from_millis(20));
+        // CE is being applied at twice the propagation RTT: a Classic
+        // ECN AQM with a deep standing queue, not L4S service.
+        controller.last_rtt = Some(Duration::from_millis(40));
+        controller.on_delivery(12_500_000, Duration::from_secs(1), None, t0);
+
+        for strike in 0..L4S_CLASSIC_AQM_STRIKES {
+            let at = t0 + ROUND_DURATION * strike;
+            for _ in 0..L4S_ECN_FLUSH_DATAGRAMS {
+                controller.on_ecn_datagram(true, at);
+            }
+        }
+        assert!(controller.l4s_fallback);
+        assert_eq!(controller.ecn_alpha, 0.0);
+
+        // Latched off: further CE windows change nothing.
+        let frozen = controller.bottleneck_bps;
+        for _ in 0..L4S_ECN_FLUSH_DATAGRAMS {
+            controller.on_ecn_datagram(true, t0 + 10 * ROUND_DURATION);
+        }
+        assert_eq!(controller.bottleneck_bps, frozen);
+    }
+
+    #[test]
+    fn l4s_shallow_queueing_backoff_triggers_where_classic_does_not() {
+        let t0 = Instant::now();
+
+        let mut classic = TitaniumController::new(t0);
+        classic.on_rtt(Duration::from_millis(20), t0);
+        let classic_bw = classic.bottleneck_bps;
+        classic.on_rtt(Duration::from_millis(23), t0);
+        assert_eq!(classic.bottleneck_bps, classic_bw);
+
+        // Same samples in L4S mode: 23 ms over a 20 ms floor crosses the
+        // shallow threshold (1.05x + 1 ms) and yields once.
+        let mut l4s = TitaniumController::new(t0);
+        l4s.l4s_enabled = true;
+        l4s.on_rtt(Duration::from_millis(20), t0);
+        l4s.on_rtt(Duration::from_millis(23), t0);
+        assert!(l4s.bottleneck_bps < classic_bw);
     }
 
     #[test]
