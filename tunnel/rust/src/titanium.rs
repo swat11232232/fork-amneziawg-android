@@ -55,7 +55,9 @@
 //! that grabs more during Startup keeps it), and instead bounds the *time*
 //! spent in that state:
 //!
-//! - the existing plateau test (three rounds without a 25% bandwidth gain),
+//! - the plateau test (three rounds without a 25% bandwidth gain, counted
+//!   only in rounds that carried a real delivery sample - an
+//!   application-limited round measures our send rate, not the path),
 //! - loss above the BBRv3 tolerance, which leaves Startup for Drain,
 //! - a queueing test: two consecutive rounds with `latest_rtt` at least
 //!   `1.25x min_rtt` exit to Drain early. This is the Hystart++-like early
@@ -148,6 +150,13 @@ const INBOUND_RTT_CONFIRMATIONS: u32 = 3;
 /// this threshold implements.
 const STARTUP_QUEUEING_RTT_FACTOR: f64 = 1.25;
 const STARTUP_QUEUE_ROUNDS: u32 = 2;
+/// Drain oversight: the latest RTT at or below this multiple of `min_rtt`
+/// means the queue Startup built has drained to the propagation floor, so
+/// Drain can hand over to ProbeBW without burning a full round at the
+/// drain gain. BBR leaves Drain when inflight falls to one BDP; with no
+/// per-packet ACK clocking, "RTT back at the floor" is the same
+/// queue-empty observation.
+const DRAIN_RTT_FACTOR: f64 = 1.05;
 /// Hard fairness cap on how long any single path may stay in Startup: a path
 /// that never plateaus, or that hides growth behind progressive queueing,
 /// must not ramp forever.
@@ -213,6 +222,11 @@ pub(crate) struct TitaniumController {
     last_round: Instant,
     last_round_rate: u64,
     startup_low_rounds: u32,
+    /// Whether a delivery sample carrying a rate signal arrived during
+    /// the current round. BBR counts a Startup plateau only "without
+    /// application limits": rounds with nothing to measure must not push
+    /// Startup toward Drain.
+    round_had_delivery: bool,
     probe_cycle: usize,
     probe_rtt_until: Option<Instant>,
     next_send: Option<Instant>,
@@ -248,6 +262,7 @@ impl TitaniumController {
             last_round: now,
             last_round_rate: INITIAL_BANDWIDTH_BPS,
             startup_low_rounds: 0,
+            round_had_delivery: false,
             probe_cycle: 0,
             probe_rtt_until: None,
             next_send: None,
@@ -290,6 +305,7 @@ impl TitaniumController {
         // happened to deliver in that one interval. Application-limited
         // samples (few bytes per poll interval) never enter the filter.
         if delivered_bytes >= MIN_DELIVERY_SAMPLE_BYTES {
+            self.round_had_delivery = true;
             self.prune_bw_samples(now);
             self.bw_samples.push_back((now, sample_bps));
             self.recompute_bottleneck();
@@ -467,6 +483,7 @@ impl TitaniumController {
                 }
                 self.min_rtt_updated = now;
                 self.last_round = now;
+                self.round_had_delivery = false;
                 self.update_rates();
                 return;
             }
@@ -476,6 +493,18 @@ impl TitaniumController {
             self.state = TitaniumState::ProbeRtt;
             self.probe_rtt_until = Some(now + PROBE_RTT_DURATION);
             self.probe_rtt_min_rtt = None;
+            self.update_rates();
+            return;
+        }
+
+        // Drain's job is to remove the queue Startup built; once the
+        // latest RTT is back at the propagation floor the queue is gone
+        // and a full round at the drain gain would only cost throughput.
+        if self.state == TitaniumState::Drain && self.queue_drained() {
+            self.state = TitaniumState::ProbeBw;
+            self.probe_cycle = 0;
+            self.last_round = now;
+            self.round_had_delivery = false;
             self.update_rates();
             return;
         }
@@ -491,9 +520,13 @@ impl TitaniumController {
                     >= self.last_round_rate.saturating_mul(5) / 4;
                 if grew_by_quarter {
                     self.startup_low_rounds = 0;
-                } else {
+                } else if self.round_had_delivery {
                     self.startup_low_rounds = self.startup_low_rounds.saturating_add(1);
                 }
+                // Otherwise the round carried no rate signal
+                // (application-limited): the unchanged estimate measures
+                // our send rate, not the path, so it is not plateau
+                // evidence and the counter is left alone.
 
                 // Fairness: Startup is the phase that hurts co-flows, because
                 // the queue it builds is what a loss-based competitor reads as
@@ -537,6 +570,7 @@ impl TitaniumController {
         }
         self.last_round_rate = self.bottleneck_bps;
         self.last_round = now;
+        self.round_had_delivery = false;
         self.update_rates();
     }
 
@@ -567,6 +601,17 @@ impl TitaniumController {
             Duration::ZERO
         } else {
             delay
+        }
+    }
+
+    /// Whether the most recent RTT sample shows the bottleneck queue has
+    /// drained back to the propagation floor.
+    fn queue_drained(&self) -> bool {
+        match (self.last_rtt, self.min_rtt) {
+            (Some(rtt), Some(minimum)) => {
+                rtt.as_secs_f64() <= minimum.as_secs_f64() * DRAIN_RTT_FACTOR
+            }
+            _ => false,
         }
     }
 
@@ -1335,6 +1380,67 @@ mod tests {
         // round would otherwise ramp indefinitely.
         controller.tick(now + STARTUP_MAX_DURATION + Duration::from_millis(1));
         assert_eq!(controller.state, TitaniumState::Drain);
+    }
+
+    #[test]
+    fn startup_plateau_ignores_application_limited_rounds() {
+        let t0 = Instant::now();
+        let mut controller = TitaniumController::new(t0);
+
+        // Three rounds pass with no delivery sample at all (idle path,
+        // keepalives only): the frozen estimate is our send rate, not the
+        // path's, so Startup must not read a plateau into it.
+        controller.tick(t0 + ROUND_DURATION);
+        controller.tick(t0 + 2 * ROUND_DURATION);
+        controller.tick(t0 + 3 * ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Startup);
+        assert_eq!(controller.startup_low_rounds, 0);
+
+        // Real traffic now arrives at a flat measured rate (100 Mbps). The
+        // first sample jumps the estimate (20 -> 100 Mbps), resetting the
+        // plateau counter; each following flat round counts once, and the
+        // third leaves Startup.
+        let flat = |c: &mut TitaniumController, at: Instant| {
+            c.on_delivery(1_250_000, Duration::from_millis(100), None, at);
+        };
+        flat(&mut controller, t0 + 3 * ROUND_DURATION);
+        controller.tick(t0 + 4 * ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Startup);
+
+        flat(&mut controller, t0 + 4 * ROUND_DURATION);
+        controller.tick(t0 + 5 * ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Startup);
+        assert_eq!(controller.startup_low_rounds, 1);
+
+        flat(&mut controller, t0 + 5 * ROUND_DURATION);
+        controller.tick(t0 + 6 * ROUND_DURATION);
+        assert_eq!(controller.startup_low_rounds, 2);
+
+        flat(&mut controller, t0 + 6 * ROUND_DURATION);
+        controller.tick(t0 + 7 * ROUND_DURATION);
+        assert_eq!(controller.state, TitaniumState::Drain);
+    }
+
+    #[test]
+    fn drain_exits_early_once_the_queue_has_drained() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.min_rtt = Some(Duration::from_millis(20));
+        controller.state = TitaniumState::Drain;
+
+        // The queue Startup built is still standing (2.5x the floor): a
+        // tick inside the round must not leave Drain early.
+        controller.last_rtt = Some(Duration::from_millis(50));
+        controller.tick(now + Duration::from_millis(1));
+        assert_eq!(controller.state, TitaniumState::Drain);
+
+        // RTT is back at the propagation floor: the queue is gone, so
+        // Drain hands over to ProbeBW immediately instead of spending a
+        // full round at the drain gain.
+        controller.last_rtt = Some(Duration::from_millis(20));
+        controller.tick(now + Duration::from_millis(2));
+        assert_eq!(controller.state, TitaniumState::ProbeBw);
+        assert_eq!(controller.probe_cycle, 0);
     }
 
     #[test]

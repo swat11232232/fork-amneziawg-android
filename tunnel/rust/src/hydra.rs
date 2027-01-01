@@ -26,8 +26,10 @@
 //!   (`MAX_STREAM_DATA`) bounds one stream, and a connection window
 //!   (`MAX_DATA`) bounds the aggregate of all streams, so neither a single
 //!   slow reader nor the sum of all readers can exhaust receiver memory.
-//!   Both windows are absolute offsets that only grow; the receiver raises
-//!   them as the application consumes bytes.
+//!   Both windows are absolute offsets that only grow; the receiver
+//!   raises them once at least half the granted window has been consumed,
+//!   so a sender never stalls a round trip waiting for fresh credit and
+//!   small reads do not each cost a control frame.
 //! - **`MAX_STREAMS` bounds concurrency.** Each endpoint advertises how many
 //!   streams its peer may cumulatively open; the credit is returned as
 //!   streams fully close, which keeps the number of live streams bounded
@@ -482,7 +484,9 @@ impl HydraConnection {
     /// how many bytes were copied. Zero means "nothing contiguous to
     /// deliver right now" (a gap is still being buffered, or the stream is
     /// at EOF - distinguish with [`HydraConnection::is_eof`]). Reading
-    /// re-grants flow-control credit to the peer.
+    /// re-grants flow-control credit to the peer once at least half the
+    /// granted window has been consumed, so the peer keeps a half-window
+    /// in flight while the update travels.
     pub(crate) fn read(&mut self, stream_id: u64, buf: &mut [u8]) -> Result<usize, HydraError> {
         let copied = {
             let stream = self
@@ -520,27 +524,59 @@ impl HydraConnection {
             copied
         };
         if copied > 0 {
+            // Window updates follow the QUIC/Chromium policy: fresh credit
+            // is advertised only once at least half the granted window has
+            // been consumed. The sender still has half a window in flight
+            // while an update travels, so it never stalls waiting a round
+            // trip for credit, and the many-small-reads pattern does not
+            // cost a control frame per read (RFC 9000 section 4.1 warns
+            // against frequent small updates). The threshold is floored at
+            // 1 so a 1-byte window still re-grants instead of deadlocking.
             let stream_credit = self.config.stream_credit;
             let mut stream_limit_update = None;
             if let Some(stream) = self.streams.get_mut(&stream_id) {
-                let new_limit = stream.recv_next_offset.saturating_add(stream_credit);
-                if new_limit > stream.recv_limit {
-                    stream.recv_limit = new_limit;
-                    stream_limit_update = Some(new_limit);
+                let remaining = stream.recv_limit.saturating_sub(stream.recv_next_offset);
+                if remaining < (stream_credit / 2).max(1) {
+                    let new_limit = stream.recv_next_offset.saturating_add(stream_credit);
+                    if new_limit > stream.recv_limit {
+                        stream.recv_limit = new_limit;
+                        stream_limit_update = Some(new_limit);
+                    }
                 }
             }
             if let Some(new_limit) = stream_limit_update {
                 self.queue_max_stream_data(stream_id, new_limit);
             }
             self.conn_consumed_total = self.conn_consumed_total.saturating_add(copied as u64);
-            let new_conn_limit = self
-                .conn_consumed_total
-                .saturating_add(self.config.connection_credit);
-            if new_conn_limit > self.recv_conn_limit {
-                self.recv_conn_limit = new_conn_limit;
-                self.pending_frames.push_back(ControlFrame::MaxData {
-                    limit: new_conn_limit,
-                });
+            let conn_remaining = self
+                .recv_conn_limit
+                .saturating_sub(self.conn_consumed_total);
+            if conn_remaining < (self.config.connection_credit / 2).max(1) {
+                let new_conn_limit = self
+                    .conn_consumed_total
+                    .saturating_add(self.config.connection_credit);
+                if new_conn_limit > self.recv_conn_limit {
+                    self.recv_conn_limit = new_conn_limit;
+                    // Coalesce with an already-pending MAX_DATA, mirroring
+                    // queue_max_stream_data: repeated reads between packets
+                    // must not stack up redundant control frames.
+                    let mut coalesced = false;
+                    for frame in &mut self.pending_frames {
+                        if let ControlFrame::MaxData {
+                            limit: pending_limit,
+                        } = frame
+                        {
+                            *pending_limit = (*pending_limit).max(new_conn_limit);
+                            coalesced = true;
+                            break;
+                        }
+                    }
+                    if !coalesced {
+                        self.pending_frames.push_back(ControlFrame::MaxData {
+                            limit: new_conn_limit,
+                        });
+                    }
+                }
             }
         }
         self.maybe_return_credit(stream_id);
@@ -1560,6 +1596,90 @@ mod tests {
 
         // Reading 10 bytes re-granted exactly 10 connection credits.
         client.write(second, &[4u8; 10]).unwrap();
+        assert_eq!(
+            client.write(second, &[5u8; 1]),
+            Err(HydraError::FlowControlBlocked(None))
+        );
+    }
+
+    #[test]
+    fn window_updates_wait_until_half_the_window_is_consumed() {
+        let mut client_config = HydraConfig::new(true);
+        client_config.stream_credit = 16;
+        client_config.connection_credit = 1024;
+        let mut server_config = HydraConfig::new(false);
+        server_config.stream_credit = 16;
+        server_config.connection_credit = 1024;
+        let mut client = HydraConnection::new(client_config).unwrap();
+        let mut server = HydraConnection::new(server_config).unwrap();
+
+        let stream = client.open_bidi().unwrap();
+        client.write(stream, &[1u8; 16]).unwrap();
+        assert_eq!(
+            client.write(stream, &[2u8; 1]),
+            Err(HydraError::FlowControlBlocked(Some(stream)))
+        );
+        pump_one_way(&mut client, &mut server, 1200);
+
+        // Exactly half the granted window consumed: half still remains in
+        // flight, so no MAX_STREAM_DATA is queued yet - the reader does
+        // not owe the peer a control frame for every small read.
+        let mut buf = [0u8; 8];
+        assert_eq!(server.read(stream, &mut buf).unwrap(), 8);
+        assert_eq!(server.stats().pending_control_frames, 0);
+
+        // One byte past halfway: the update is queued, and once it lands
+        // the client has 9 more bytes of credit (limit 9 + window 16 = 25,
+        // 16 already sent) without the reader draining the stream.
+        let mut one = [0u8; 1];
+        assert_eq!(server.read(stream, &mut one).unwrap(), 1);
+        assert_eq!(server.stats().pending_control_frames, 1);
+        pump_one_way(&mut server, &mut client, 1200);
+        client.write(stream, &[3u8; 9]).unwrap();
+        assert_eq!(
+            client.write(stream, &[4u8; 1]),
+            Err(HydraError::FlowControlBlocked(Some(stream)))
+        );
+    }
+
+    #[test]
+    fn connection_window_updates_also_wait_for_half_consumption() {
+        let mut client_config = HydraConfig::new(true);
+        client_config.stream_credit = 1024;
+        client_config.connection_credit = 16;
+        let mut server_config = HydraConfig::new(false);
+        server_config.stream_credit = 1024;
+        server_config.connection_credit = 16;
+        let mut client = HydraConnection::new(client_config).unwrap();
+        let mut server = HydraConnection::new(server_config).unwrap();
+
+        let first = client.open_bidi().unwrap();
+        let second = client.open_bidi().unwrap();
+        client.write(first, &[1u8; 10]).unwrap();
+        client.write(second, &[2u8; 6]).unwrap();
+        assert_eq!(
+            client.write(second, &[3u8; 1]),
+            Err(HydraError::FlowControlBlocked(None))
+        );
+        pump_one_way(&mut client, &mut server, 1200);
+
+        // Half the connection window consumed (8 of 16): no MAX_DATA yet.
+        // The per-stream windows are huge here, so no stream update is
+        // owed either.
+        let mut buf = [0u8; 8];
+        assert_eq!(server.read(first, &mut buf).unwrap(), 8);
+        assert_eq!(server.stats().pending_control_frames, 0);
+
+        // Past halfway (9 of 16 consumed in total): MAX_DATA is queued as
+        // the only pending control frame.
+        let mut one = [0u8; 1];
+        assert_eq!(server.read(first, &mut one).unwrap(), 1);
+        assert_eq!(server.stats().pending_control_frames, 1);
+
+        pump_one_way(&mut server, &mut client, 1200);
+        // The new connection limit is 9 + 16 = 25; 16 bytes already sent,
+        // so exactly 9 more fit, on any stream.
+        client.write(second, &[4u8; 9]).unwrap();
         assert_eq!(
             client.write(second, &[5u8; 1]),
             Err(HydraError::FlowControlBlocked(None))
