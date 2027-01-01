@@ -1115,6 +1115,7 @@ mod tests {
 
         // IPv6: SYN urgent, DSCP AF41 (34) urgent, plain UDP normal.
         let mut syn6 = udp6(1111, 443, 0, 76);
+        syn6[6] = 6; // TCP, not the builder's UDP
         syn6[52] = 0x50;
         syn6[53] = 0x02;
         assert_eq!(class_of(&syn6), URGENT);
