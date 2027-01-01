@@ -1,4 +1,5 @@
 use crate::config::{parse_userspace_config, select_route, IpPrefix, Route};
+use crate::hydra::{self, Mux, Received, SendOutcome, Settings as HydraSettings};
 use crate::pacing::{PacingFeed, RawPacingSample};
 use crate::rpc::SessionRpcServer;
 use crate::titanium::TitaniumPacer;
@@ -45,6 +46,64 @@ struct PeerRuntime {
     allowed_ips: Vec<IpPrefix>,
     amnezia: Amnezia3Config,
     tunnel: Tunn,
+    /// Present only when the configuration enabled HYDRA. `None` keeps the
+    /// peer on the byte-for-byte compatible data path.
+    hydra: Option<PeerHydra>,
+}
+
+/// Per-peer HYDRA state: the multiplexer plus the table that maps an inner
+/// flow's 5-tuple to the stream it was assigned.
+struct PeerHydra {
+    mux: Mux,
+    flows: HashMap<hydra::FlowKey, u64>,
+    /// Reused datagram buffer, so framing a packet does not allocate.
+    scratch: Vec<u8>,
+}
+
+impl PeerHydra {
+    fn new(role: hydra::Role, settings: HydraSettings) -> Self {
+        Self {
+            mux: Mux::new(role, settings),
+            flows: HashMap::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Assign one inner IP packet to its flow's stream and queue it there.
+    ///
+    /// Returns [`SendOutcome::Passthrough`] when the packet cannot be framed —
+    /// it is oversized for one datagram, or the peer's stream budget is spent —
+    /// so the caller can send it as a plain payload instead of dropping it.
+    fn push_packet(&mut self, packet: &[u8]) -> SendOutcome {
+        let Some((key, priority)) = hydra::classify(packet) else {
+            return SendOutcome::Passthrough;
+        };
+        // `copied()` ends the borrow of the flow table before the match, so the
+        // arm that opens a stream can write to it.
+        let existing = self.flows.get(&key).copied();
+        let stream_id = match existing {
+            Some(stream_id) if self.mux.is_open(stream_id) => stream_id,
+            _ => match self.mux.open_local_stream(priority) {
+                Ok(stream_id) => {
+                    self.flows.insert(key, stream_id);
+                    stream_id
+                }
+                Err(_) => return SendOutcome::Passthrough,
+            },
+        };
+        match self.mux.send_packet(stream_id, priority, packet) {
+            Ok(outcome) => outcome,
+            Err(_) => SendOutcome::Passthrough,
+        }
+    }
+
+    /// Collect every datagram the multiplexer currently wants to send.
+    fn drain_datagrams(&mut self, datagrams: &mut Vec<Vec<u8>>) {
+        let Self { mux, scratch, .. } = self;
+        while let Some(length) = mux.poll_datagram(scratch) {
+            datagrams.push(scratch[..length].to_vec());
+        }
+    }
 }
 
 struct EngineState {
@@ -103,6 +162,8 @@ impl EngineRecord {
         let local_public_key = PublicKey::from(&private_key);
         let rate_limiter = Arc::new(RateLimiter::new(&local_public_key, HANDSHAKE_RATE_LIMIT));
         let interface_amnezia = parsed.amnezia.clone();
+        // Copy out before `parsed.peers` is consumed below.
+        let hydra_settings = parsed.hydra;
         let mut used_indices = HashSet::with_capacity(parsed.peers.len());
         let mut peers = Vec::with_capacity(parsed.peers.len());
         let mut routes = Vec::new();
@@ -143,6 +204,10 @@ impl EngineRecord {
                 allowed_ips,
                 amnezia: peer_amnezia,
                 tunnel,
+                // An Android tunnel is the client half: it opens 0, 4, 8, …
+                // and treats the peer's odd IDs as its own.
+                hydra: hydra_settings
+                    .map(|settings| PeerHydra::new(hydra::Role::Client, settings)),
             });
         }
 
@@ -729,14 +794,87 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
     };
     let peer = &mut state.peers[peer_index];
     let endpoint = peer.endpoint;
-    match peer.tunnel.encapsulate(packet, output) {
-        TunnResult::WriteToNetwork(packet) => {
-            let packet = Bytes::copy_from_slice(packet);
-            let mut queued = drain_peer_queue(&mut peer.tunnel);
-            queued.push(packet);
-            network_packets(endpoint, queued)
+    let PeerRuntime { tunnel, hydra, .. } = peer;
+    let mut packets = Vec::new();
+
+    match hydra {
+        // No multiplexer: the payload goes to awgtun untouched, exactly as
+        // every configuration without `hydra=on` expects.
+        None => seal_and_queue(tunnel, packet, output, endpoint, &mut packets),
+        Some(hydra) => {
+            let passthrough = match hydra.push_packet(packet) {
+                SendOutcome::Queued => false,
+                SendOutcome::Passthrough => true,
+                // Backpressure: dropping is correct for IP traffic, whose own
+                // transport retransmits, and it keeps the queue bounded.
+                SendOutcome::Dropped => return packets,
+            };
+            let mut datagrams = Vec::new();
+            hydra.drain_datagrams(&mut datagrams);
+            if passthrough {
+                // Oversized packet or exhausted stream budget: send it as a
+                // plain payload so the peer still receives it.
+                seal_and_queue(tunnel, packet, output, endpoint, &mut packets);
+            }
+            for datagram in datagrams {
+                seal_and_queue(tunnel, &datagram, output, endpoint, &mut packets);
+            }
         }
-        _ => Vec::new(),
+    }
+
+    packets
+}
+
+/// Encapsulate one payload and append everything awgtun produced for it,
+/// including whatever its outgoing queue already held.
+fn seal_and_queue(
+    tunnel: &mut Tunn,
+    payload: &[u8],
+    output: &mut [u8],
+    endpoint: Option<SocketAddr>,
+    packets: &mut Vec<NetworkPacket>,
+) {
+    if let TunnResult::WriteToNetwork(sealed) = tunnel.encapsulate(payload, output) {
+        let sealed = Bytes::copy_from_slice(sealed);
+        let mut queued = drain_peer_queue(tunnel);
+        queued.push(sealed);
+        packets.extend(network_packets(endpoint, queued));
+    }
+}
+
+/// Feed one decapsulated payload to the multiplexer.
+///
+/// `None` means "this was not a HYDRA envelope, treat it as an ordinary IP
+/// packet". `Some(packets)` means it was, and carries the inner packets that
+/// were delivered — possibly none, when the datagram held only control frames.
+fn hydra_inbound(hydra: Option<&mut PeerHydra>, payload: &[u8]) -> Option<Vec<Bytes>> {
+    let hydra = hydra?;
+    let frames = hydra::frames_region(payload)?;
+    let mut received = Vec::new();
+    if hydra.mux.receive(frames, &mut received).is_err() {
+        // A malformed envelope costs this datagram, not the tunnel.
+        return Some(Vec::new());
+    }
+    let mut packets = Vec::new();
+    for event in received {
+        match event {
+            Received::Packet { data, .. } | Received::Bytes { data, .. } => {
+                packets.push(Bytes::from(data));
+            }
+            _ => {}
+        }
+    }
+    Some(packets)
+}
+
+/// Keep the inner packets whose source address the peer is allowed to claim.
+fn extend_allowed(packets: &mut Vec<Bytes>, allowed_ips: &[IpPrefix], inner: Vec<Bytes>) {
+    for packet in inner {
+        if let Some(source) = hydra::ip_source(&packet) {
+            if source_is_allowed(allowed_ips, source) {
+                packets.push(packet);
+            }
+        }
     }
 }
 
@@ -842,16 +980,26 @@ fn decapsulate_packet(
             TunnResult::WriteToTunnelV4(bytes, source_ip) => {
                 accepted = true;
                 authenticated = true;
-                if source_is_allowed(&peer.allowed_ips, IpAddr::V4(source_ip)) {
-                    tunnel_packets.push(Bytes::copy_from_slice(bytes));
+                match hydra_inbound(peer.hydra.as_mut(), bytes) {
+                    Some(inner) => extend_allowed(&mut tunnel_packets, &peer.allowed_ips, inner),
+                    None => {
+                        if source_is_allowed(&peer.allowed_ips, IpAddr::V4(source_ip)) {
+                            tunnel_packets.push(Bytes::copy_from_slice(bytes));
+                        }
+                    }
                 }
                 break;
             }
             TunnResult::WriteToTunnelV6(bytes, source_ip) => {
                 accepted = true;
                 authenticated = true;
-                if source_is_allowed(&peer.allowed_ips, IpAddr::V6(source_ip)) {
-                    tunnel_packets.push(Bytes::copy_from_slice(bytes));
+                match hydra_inbound(peer.hydra.as_mut(), bytes) {
+                    Some(inner) => extend_allowed(&mut tunnel_packets, &peer.allowed_ips, inner),
+                    None => {
+                        if source_is_allowed(&peer.allowed_ips, IpAddr::V6(source_ip)) {
+                            tunnel_packets.push(Bytes::copy_from_slice(bytes));
+                        }
+                    }
                 }
                 break;
             }
@@ -968,6 +1116,19 @@ fn update_timers(
             let mut queued = drain_peer_queue(&mut peer.tunnel);
             queued.push(packet);
             packets.extend(network_packets(endpoint, queued));
+        }
+
+        // HYDRA data that was blocked on flow control, or that did not fit the
+        // datagram it was queued for, drains on the timer tick.
+        if peer.hydra.as_ref().is_some_and(|hydra| hydra.mux.has_pending()) {
+            let PeerRuntime { tunnel, hydra, .. } = peer;
+            if let Some(hydra) = hydra.as_mut() {
+                let mut datagrams = Vec::new();
+                hydra.drain_datagrams(&mut datagrams);
+                for datagram in datagrams {
+                    seal_and_queue(tunnel, &datagram, output, endpoint, &mut packets);
+                }
+            }
         }
     }
 
@@ -1333,6 +1494,9 @@ mod tests {
             allowed_ips: Vec::new(),
             amnezia: config.clone(),
             tunnel: client,
+            // This test exercises the plain data path on purpose: HYDRA stays
+            // out of the picture, exactly as it does for a config without it.
+            hydra: None,
         };
         let mut peer_index_by_key = HashMap::new();
         peer_index_by_key.insert(*peer_public.as_bytes(), 0);
@@ -1353,6 +1517,75 @@ mod tests {
         assert_eq!(state.lock().peers[0].endpoint, Some(old_endpoint));
         assert!(actions.network.is_empty());
         assert!(actions.tunnel.is_empty());
+    }
+
+    #[test]
+    fn hydra_envelopes_carry_inner_packets_between_two_endpoints() {
+        let settings = HydraSettings::new(128, 1 << 20, 1 << 18, 1200);
+        let mut client = PeerHydra::new(hydra::Role::Client, settings);
+        let mut server = PeerHydra::new(hydra::Role::Server, settings);
+
+        let mut packet = vec![0u8; 20 + 8 + 32];
+        let total = packet.len() as u16;
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&total.to_be_bytes());
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        packet[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        packet[20..22].copy_from_slice(&5353u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&5353u16.to_be_bytes());
+
+        assert_eq!(client.push_packet(&packet), SendOutcome::Queued);
+        let mut datagrams = Vec::new();
+        client.drain_datagrams(&mut datagrams);
+        assert!(!datagrams.is_empty(), "the multiplexer produced a datagram");
+
+        let mut delivered = Vec::new();
+        for datagram in datagrams {
+            // Each datagram is a valid AmneziaWG payload: an IP-shaped
+            // envelope that `frames_region` recognises.
+            assert!(hydra::frames_region(&datagram).is_some());
+            if let Some(inner) = hydra_inbound(Some(&mut server), &datagram) {
+                delivered.extend(inner);
+            }
+        }
+        assert_eq!(delivered.len(), 1, "exactly one inner packet came back");
+        assert_eq!(delivered[0].as_ref(), &packet[..]);
+
+        // The server can answer on the same stream; the client decodes it.
+        let mut reply = vec![0u8; 20 + 8 + 8];
+        let total = reply.len() as u16;
+        reply[0] = 0x45;
+        reply[2..4].copy_from_slice(&total.to_be_bytes());
+        reply[9] = 17;
+        reply[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        reply[16..20].copy_from_slice(&[10, 0, 0, 1]);
+        reply[20..22].copy_from_slice(&5353u16.to_be_bytes());
+        reply[22..24].copy_from_slice(&5353u16.to_be_bytes());
+        assert_eq!(server.push_packet(&reply), SendOutcome::Queued);
+        let mut answers = Vec::new();
+        server.drain_datagrams(&mut answers);
+        let mut back = Vec::new();
+        for datagram in answers {
+            if let Some(inner) = hydra_inbound(Some(&mut client), &datagram) {
+                back.extend(inner);
+            }
+        }
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].as_ref(), &reply[..]);
+    }
+
+    #[test]
+    fn a_plain_ip_payload_is_not_mistaken_for_a_hydra_envelope() {
+        let mut packet = vec![0u8; 40];
+        packet[0] = 0x45;
+        packet[2..4].copy_from_slice(&40u16.to_be_bytes());
+        packet[9] = 6;
+        assert!(hydra::frames_region(&packet).is_none());
+
+        let settings = HydraSettings::new(64, 1 << 20, 1 << 18, 1200);
+        let mut peer = PeerHydra::new(hydra::Role::Client, settings);
+        assert!(hydra_inbound(Some(&mut peer), &packet).is_none());
     }
 
     #[test]

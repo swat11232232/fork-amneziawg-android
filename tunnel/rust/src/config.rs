@@ -1,3 +1,4 @@
+use crate::hydra::{Settings as HydraSettings, DEFAULT_DATAGRAM_SIZE};
 use awgtun::amnezia::{Amnezia3Config, U32Range};
 use awgtun::serialization::KeyBytes;
 use sha3::{Digest, Sha3_256};
@@ -74,6 +75,10 @@ pub(crate) struct ParsedConfig {
     pub(crate) listen_port: u16,
     pub(crate) amnezia: Amnezia3Config,
     pub(crate) peers: Vec<PeerConfig>,
+    /// HYDRA limits when the configuration asked for stream multiplexing.
+    /// `None` — the default, and what every configuration written before HYDRA
+    /// existed produces — leaves the engine on exactly the old data path.
+    pub(crate) hydra: Option<HydraSettings>,
     /// SHA3-256 of the exact userspace config string this struct was parsed
     /// from. Used as a configuration fingerprint for the active session;
     /// because the input contains key material, only the digest ever leaves
@@ -141,6 +146,12 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     let mut peers = Vec::new();
     let mut seen_public_keys = HashSet::new();
     let mut current_peer: Option<PeerConfig> = None;
+    // HYDRA is opt-in: these stay empty for every pre-HYDRA configuration.
+    let mut hydra_enabled = false;
+    let mut hydra_max_streams: Option<u64> = None;
+    let mut hydra_max_data: Option<u64> = None;
+    let mut hydra_max_stream_data: Option<u64> = None;
+    let mut hydra_datagram_size: Option<usize> = None;
 
     for raw_line in input.lines() {
         let line = raw_line.trim();
@@ -227,6 +238,28 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                     .parse::<bool>()
                     .map_err(|_| "invalid replace_peers flag".to_owned())?;
             }
+            // HYDRA interface keys. They are consumed here and never forwarded
+            // to `Amnezia3Config::parse`, and they are optional: a
+            // configuration that does not mention them parses to the same
+            // engine state as before HYDRA existed.
+            "hydra" => {
+                hydra_enabled = value
+                    .parse::<bool>()
+                    .map_err(|_| "invalid hydra flag".to_owned())?;
+            }
+            "hydra_max_streams" => {
+                hydra_max_streams = Some(parse_hydra_number(&key, value, 1, 4096)?);
+            }
+            "hydra_max_data" => {
+                hydra_max_data = Some(parse_hydra_number(&key, value, 1024, 1 << 30)?);
+            }
+            "hydra_max_stream_data" => {
+                hydra_max_stream_data = Some(parse_hydra_number(&key, value, 1024, 1 << 30)?);
+            }
+            "hydra_datagram_size" => {
+                let size = parse_hydra_number(&key, value, 128, u64::from(u16::MAX))?;
+                hydra_datagram_size = Some(usize::try_from(size).unwrap_or(usize::from(u16::MAX)));
+            }
             _ if is_amnezia_key(&key) => {
                 interface_amnezia.push_str(&key);
                 interface_amnezia.push('=');
@@ -245,13 +278,58 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
     let amnezia = Amnezia3Config::parse(interface_amnezia.as_str())
         .map_err(|_| "invalid AmneziaWG interface settings".to_owned())?;
 
+    let hydra = if hydra_enabled {
+        // Default the datagram size to one full-MTU packet plus the envelope
+        // and frame headers, so a maximum-size inner packet still fits in a
+        // single HYDRA datagram instead of falling back to a plain payload.
+        let default_size = usize::try_from(amnezia.mtu)
+            .unwrap_or(usize::from(u16::MAX))
+            .saturating_add(64)
+            .max(DEFAULT_DATAGRAM_SIZE);
+        Some(HydraSettings::new(
+            hydra_max_streams.unwrap_or(256),
+            hydra_max_data.unwrap_or(8 << 20),
+            hydra_max_stream_data.unwrap_or(1 << 20),
+            hydra_datagram_size.unwrap_or(default_size),
+        ))
+    } else {
+        if hydra_max_streams.is_some()
+            || hydra_max_data.is_some()
+            || hydra_max_stream_data.is_some()
+            || hydra_datagram_size.is_some()
+        {
+            // Silently ignoring tuning for a disabled feature is how a tunnel
+            // ends up "configured" and not multiplexed; refuse instead.
+            return Err("HYDRA tuning keys require hydra=on".to_owned());
+        }
+        None
+    };
+
     Ok(ParsedConfig {
         private_key: *private_key,
         listen_port,
         amnezia,
         peers,
+        hydra,
         config_sha3_256: sha3_256(input.as_bytes()),
     })
+}
+
+/// Parse one numeric HYDRA setting, rejecting values outside `minimum..=maximum`
+/// instead of silently clamping them like the runtime limits do.
+fn parse_hydra_number(
+    key: &str,
+    value: &str,
+    minimum: u64,
+    maximum: u64,
+) -> Result<u64, String> {
+    let parsed = value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {key} value"))?;
+    if parsed < minimum || parsed > maximum {
+        return Err(format!("{key} is outside {minimum}..={maximum}"));
+    }
+    Ok(parsed)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -388,5 +466,102 @@ mod tests {
             "private_key={PRIVATE_KEY}\npublic_key={PRIVATE_KEY}\nendpoint=vpn.example:51820\n"
         );
         assert!(parse_userspace_config(&config).is_err());
+    }
+
+    #[test]
+    fn configurations_without_hydra_keys_keep_the_old_engine_state() {
+        // Every configuration written before HYDRA existed lands here, and the
+        // multiplexer must stay completely off for it.
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nlisten_port=51820\nmtu=1280\njc=2\nh1=5\nh2=6\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n\
+             persistent_keepalive_interval=25\n"
+        );
+        let parsed = parse_userspace_config(&config).expect("valid UAPI settings");
+        assert!(parsed.hydra.is_none());
+        assert_eq!(parsed.amnezia.mtu, 1280);
+        assert_eq!(parsed.peers.len(), 1);
+    }
+
+    #[test]
+    fn hydra_keys_enable_the_multiplexer_and_are_not_forwarded_to_amneziawg() {
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nmtu=1420\nhydra=on\nhydra_max_streams=512\n\
+             hydra_max_data=4194304\nhydra_max_stream_data=262144\nhydra_datagram_size=1400\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let parsed = parse_userspace_config(&config).expect("valid HYDRA settings");
+        let hydra = parsed.hydra.expect("hydra is enabled");
+        assert_eq!(hydra.max_streams, 512);
+        assert_eq!(hydra.max_data, 4_194_304);
+        assert_eq!(hydra.max_stream_data, 262_144);
+        assert_eq!(hydra.datagram_size, 1400);
+        // The AmneziaWG parser never sees the HYDRA keys.
+        assert_eq!(parsed.amnezia.mtu, 1420);
+    }
+
+    #[test]
+    fn hydra_defaults_follow_the_tunnel_mtu() {
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nmtu=1420\nhydra=on\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let hydra = parse_userspace_config(&config)
+            .expect("valid HYDRA settings")
+            .hydra
+            .expect("hydra is enabled");
+        assert_eq!(hydra.datagram_size, 1420 + 64);
+        assert_eq!(hydra.max_streams, 256);
+
+        // The AWG default MTU (1420 as well) still yields a usable size.
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nhydra=on\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        let hydra = parse_userspace_config(&config)
+            .expect("valid HYDRA settings")
+            .hydra
+            .expect("hydra is enabled");
+        assert!(hydra.datagram_size >= DEFAULT_DATAGRAM_SIZE);
+    }
+
+    #[test]
+    fn hydra_tuning_without_the_flag_and_out_of_range_values_are_rejected() {
+        let tuning_only = format!(
+            "private_key={PRIVATE_KEY}\nhydra_max_streams=64\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        assert!(parse_userspace_config(&tuning_only).is_err());
+
+        for (key, value) in [
+            ("hydra=maybe", "hydra=maybe"),
+            ("hydra_max_streams", "hydra_max_streams=0"),
+            ("hydra_max_streams", "hydra_max_streams=100000"),
+            ("hydra_max_data", "hydra_max_data=12"),
+            ("hydra_datagram_size", "hydra_datagram_size=100"),
+            ("hydra_datagram_size", "hydra_datagram_size=70000"),
+            ("hydra_max_stream_data", "hydra_max_stream_data=abc"),
+        ] {
+            let config = format!(
+                "private_key={PRIVATE_KEY}\nhydra=on\n{value}\n\
+                 public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+            );
+            assert!(
+                parse_userspace_config(&config).is_err(),
+                "{key} with an invalid value must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_interface_keys_are_still_rejected() {
+        let config = format!(
+            "private_key={PRIVATE_KEY}\nhydra_streams=8\n\
+             public_key={SECOND_PUBLIC_KEY}\nallowed_ip=0.0.0.0/0\n"
+        );
+        assert!(
+            parse_userspace_config(&config).is_err(),
+            "a near-miss of a HYDRA key must not be accepted silently"
+        );
     }
 }
