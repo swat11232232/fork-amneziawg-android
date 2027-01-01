@@ -127,6 +127,9 @@ pub(crate) const MAX_WINDOW_BYTES: u64 = 1 << 30;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Role {
     Client,
+    /// The Android engine only ever acts as the client half; the server half is
+    /// what the unit tests drive the client against.
+    #[cfg_attr(not(test), allow(dead_code))]
     Server,
 }
 
@@ -252,8 +255,6 @@ pub(crate) enum HydraError {
     StreamClosed,
     /// A HYDRA peer announced shutdown; new streams are refused.
     GoAway,
-    /// The datagram does not carry a HYDRA envelope.
-    NotEnvelope,
 }
 
 impl HydraError {
@@ -267,7 +268,6 @@ impl HydraError {
             HydraError::StreamIdNotAllowed => "HYDRA stream ID is not allowed",
             HydraError::StreamClosed => "HYDRA stream is already closed",
             HydraError::GoAway => "HYDRA connection is shutting down",
-            HydraError::NotEnvelope => "payload is not a HYDRA envelope",
         }
     }
 }

@@ -73,7 +73,10 @@ jobs:
               raise SystemExit(0)
 
           lines = log_path.read_text(errors="replace").splitlines()
-          warnings = [line.strip() for line in lines if re.match(r"^warning:", line)]
+          # `--message-format short` prints "path:line:col: warning: ...", so
+          # the severity is not always at the start of the line; match both.
+          severity = re.compile(r"^(?:warning|error):|: (?:warning|error)(?:\[[A-Z0-9]+\])?:")
+          warnings = [line.strip() for line in lines if severity.search(line)]
           seen = set()
           reported = 0
           for warning in warnings:

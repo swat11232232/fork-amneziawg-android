@@ -29,6 +29,7 @@ struct Outbound {
     kind: OutboundKind,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 enum OutboundKind {
     Bytes { fin: bool },
     Packet { priority: u8 },
@@ -95,7 +96,9 @@ impl SendStream {
         Ok(())
     }
 
-    /// Queue ordered stream bytes, optionally ending the stream.
+    /// Queue ordered stream bytes, optionally ending the stream. Reached
+    /// through `Mux::send_bytes`, which the unit tests drive.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn queue_bytes(&mut self, data: &[u8], fin: bool) -> Result<(), HydraError> {
         if self.stop.is_some() || self.fin_queued {
             return Err(HydraError::StreamClosed);
@@ -458,7 +461,11 @@ impl RecvStream {
 
 /// One stream: an identity, a scheduling weight and the two halves.
 pub(crate) struct Stream {
+    /// Identity and class are kept next to the state they describe, even
+    /// though the scheduler works from `weight` alone.
+    #[allow(dead_code)]
     pub(crate) id: u64,
+    #[allow(dead_code)]
     pub(crate) priority: Priority,
     pub(crate) weight: u32,
     pub(crate) send: SendStream,
@@ -482,13 +489,6 @@ impl Stream {
             recv: RecvStream::new(recv_window),
             locally_initiated,
         }
-    }
-
-    /// A stream can be forgotten once it is fully drained and has nothing to
-    /// send. Local streams keep their entries so the engine's flow table stays
-    /// valid; the multiplexer reuses the ID only on an explicit reset.
-    pub(crate) fn is_finished(&self) -> bool {
-        !self.send.has_pending() && self.recv.is_idle() && self.recv.has_reset()
     }
 }
 

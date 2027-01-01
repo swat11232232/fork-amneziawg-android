@@ -134,6 +134,7 @@ impl Mux {
     }
 
     /// Number of live streams, for diagnostics and tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stream_count(&self) -> usize {
         self.streams.len()
     }
@@ -191,6 +192,11 @@ impl Mux {
     }
 
     /// Queue ordered bytes on a stream, optionally ending it.
+    ///
+    /// The engine's data path frames IP packets with [`Mux::send_packet`]; the
+    /// ordered byte stream is the other half of HYDRA's contract with callers
+    /// and is exercised by the unit tests, so it stays available in the lib.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn send_bytes(
         &mut self,
         stream_id: u64,
@@ -496,9 +502,7 @@ impl Mux {
         let total = self.open_order.len();
         let mut scanned = 0;
         while scanned < total {
-            let Some(stream_id) = self.open_order.pop_front() else {
-                return None;
-            };
+            let stream_id = self.open_order.pop_front()?;
             scanned += 1;
             let idle = self.streams.get(&stream_id).is_some_and(|stream| {
                 !stream.locally_initiated && !stream.send.has_pending() && stream.recv.is_idle()
@@ -710,10 +714,11 @@ mod tests {
 
     #[test]
     fn a_flow_control_blocked_stream_does_not_stop_the_others() {
-        // One 60-byte stream window: a stream may frame a single 60-byte
-        // packet before it is capped, while small packets on another stream
-        // keep flowing in the same datagram.
-        let narrow = Settings::new(64, 1 << 20, 64, 1200);
+        // 1024 bytes is the smallest per-stream window `Settings` allows, so a
+        // 120-byte packet fits exactly eight times before the stream is capped.
+        // The other stream's packets are small enough to stay inside the same
+        // window, which is what proves the cap applies per stream.
+        let narrow = Settings::new(64, 1 << 20, 1024, 1200);
         let mut client = Mux::new(Role::Client, narrow);
         let mut server = Mux::new(Role::Server, narrow);
         let mut scratch = Vec::new();
@@ -730,34 +735,42 @@ mod tests {
 
         let capped = client.open_local_stream(Priority::Bulk).expect("stream");
         let healthy = client.open_local_stream(Priority::Interactive).expect("stream");
-        for _ in 0..3 {
+        for _ in 0..12 {
             client
-                .send_packet(capped, Priority::Bulk, &[0x45; 60])
+                .send_packet(capped, Priority::Bulk, &[0x45; 120])
                 .expect("queue");
             client
                 .send_packet(healthy, Priority::Interactive, &[0x60; 20])
                 .expect("queue");
         }
 
-        // A single datagram: the capped stream contributes exactly one packet,
-        // its neighbour several. The capped stream never blocks the datagram.
+        // Drain every datagram the client still wants to send. The capped
+        // stream stops exactly at its window, while the neighbour delivers
+        // everything: a blocked stream never stalls the datagram or the others.
+        let mut capped_packets = 0;
+        let mut healthy_packets = 0;
         let mut datagram = Vec::new();
-        let length = client.poll_datagram(&mut datagram).expect("datagram");
-        let frames = frames_region(&datagram[..length]).expect("envelope");
-        let mut delivered = Vec::new();
-        server.receive(frames, &mut delivered).expect("frames apply");
-        let capped_packets = delivered
-            .iter()
-            .filter(|event| matches!(event, Received::Packet { stream_id, .. } if *stream_id == capped))
-            .count();
-        let healthy_packets = delivered
-            .iter()
-            .filter(|event| matches!(event, Received::Packet { stream_id, .. } if *stream_id == healthy))
-            .count();
-        assert_eq!(capped_packets, 1, "the capped stream sends one packet");
-        assert!(
-            healthy_packets > capped_packets,
-            "the uncapped stream keeps sending: {healthy_packets} vs {capped_packets}"
+        while let Some(length) = client.poll_datagram(&mut datagram) {
+            let frames = frames_region(&datagram[..length]).expect("envelope");
+            let mut delivered = Vec::new();
+            server.receive(frames, &mut delivered).expect("frames apply");
+            for event in delivered {
+                if let Received::Packet { stream_id, .. } = event {
+                    if stream_id == capped {
+                        capped_packets += 1;
+                    } else if stream_id == healthy {
+                        healthy_packets += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            capped_packets, 8,
+            "the capped stream stops at its 1024-byte window"
+        );
+        assert_eq!(
+            healthy_packets, 12,
+            "the uncapped stream delivers every packet"
         );
     }
 
