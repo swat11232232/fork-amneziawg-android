@@ -579,18 +579,21 @@ fn classify_with_class(packet: &[u8]) -> (FlowKey, usize) {
 /// ACKs, window probes, keepalives). `l4_total_len` is the IP payload
 /// length (everything after the IP header, as bounded by the IP total).
 fn tcp_is_control(l4: &[u8], l4_total_len: usize) -> bool {
-    if l4.len() < 20 || l4_total_len < 20 {
+    if l4.len() < 20 {
         return false;
     }
     let flags = l4[13];
     if flags & 0x07 != 0 {
-        return true; // FIN | SYN | RST
+        return true; // FIN | SYN | RST — judged on the flags byte alone.
     }
     let header_len = ((l4[12] >> 4) as usize) * 4;
     if header_len < 20 {
         return false;
     }
-    l4_total_len.saturating_sub(header_len) == 0
+    // No payload beyond the TCP header: pure ACK (or keepalive/window
+    // probe). Require the IP length to agree exactly, so a bogus length
+    // field cannot mark data segments urgent.
+    l4_total_len == header_len
 }
 
 fn classify_v4(p: &[u8]) -> Option<(FlowKey, usize)> {
@@ -809,6 +812,7 @@ mod tests {
     fn udp6(src_port: u16, dst_port: u16, tag: u8, total_len: usize) -> Vec<u8> {
         let mut p = vec![tag; total_len];
         p[0] = 0x60;
+        p[4..6].copy_from_slice(&(total_len.saturating_sub(40) as u16).to_be_bytes());
         p[6] = 17;
         p[8..24].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
         let remote = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
