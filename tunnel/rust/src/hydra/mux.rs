@@ -62,7 +62,10 @@ pub(crate) struct Mux {
     /// defaults below are exactly what both ends would have advertised.
     settings_sent: bool,
     next_local_stream: u64,
-    opened_local_streams: u64,
+    /// Locally initiated streams currently open. The peer's `MAX_STREAMS`
+    /// limit is about open streams, not about every stream this endpoint ever
+    /// opened, so this is decremented when one is retired.
+    local_streams: u64,
     peer_max_data: u64,
     peer_max_stream_data: u64,
     peer_max_streams: u64,
@@ -95,7 +98,7 @@ impl Mux {
                 Role::Client => 0,
                 Role::Server => 1,
             },
-            opened_local_streams: 0,
+            local_streams: 0,
             peer_max_data: local.max_data,
             peer_max_stream_data: local.max_stream_data,
             peer_max_streams: local.max_streams,
@@ -144,7 +147,13 @@ impl Mux {
         if self.goaway.is_some() {
             return Err(HydraError::GoAway);
         }
-        if self.opened_local_streams >= self.peer_max_streams {
+        if self.local_streams >= self.peer_max_streams {
+            // The peer's limit covers open streams, so a drained one can be
+            // retired instead of refusing to carry a new flow: the engine
+            // notices a retired stream (`is_open`) and opens a fresh one.
+            self.evict_drained_local_stream();
+        }
+        if self.local_streams >= self.peer_max_streams {
             return Err(HydraError::StreamLimitExceeded);
         }
         if self.streams.len() >= self.local.max_streams as usize {
@@ -152,7 +161,6 @@ impl Mux {
         }
         let stream_id = self.next_local_stream;
         self.next_local_stream = stream_id.saturating_add(4);
-        self.opened_local_streams = self.opened_local_streams.saturating_add(1);
         self.create_stream(stream_id, priority, true);
         // Announce our receive window for the new stream up front, so the peer
         // never has to guess how much it may send back on it.
@@ -302,10 +310,9 @@ impl Mux {
         frame::decode_frames(frames, &mut decoded)?;
         self.received_datagrams = self.received_datagrams.saturating_add(1);
         for frame in decoded {
+            // Every arm charges `recv_total` only after its data is accepted,
+            // so the connection window can never be overrun here.
             self.handle_frame(frame, output)?;
-        }
-        if self.recv_total > self.recv_limit {
-            return Err(HydraError::FlowControlExceeded);
         }
         self.maybe_connection_window_update();
         Ok(())
@@ -332,7 +339,11 @@ impl Mux {
                 if let Some(stream) = self.streams.get_mut(&stream_id) {
                     stream.send.on_max_stream_data(maximum);
                 }
-                self.schedule(stream_id);
+                // Only wake a stream that exists: credit for a stream this
+                // endpoint never opened must not add a phantom scheduler entry.
+                if self.streams.contains_key(&stream_id) {
+                    self.schedule(stream_id);
+                }
             }
             Frame::MaxStreams { maximum } => {
                 if maximum > self.peer_max_streams {
@@ -348,17 +359,36 @@ impl Mux {
                 data,
                 fin,
             } => {
-                self.recv_total = self.recv_total.saturating_add(data.len() as u64);
-                let stream = self.stream_for_peer(stream_id)?;
-                stream.recv.on_stream(offset, &data, fin)?;
-                stream.recv.drain(stream_id, output);
+                let credit = self.recv_limit.saturating_sub(self.recv_total);
+                let charged = {
+                    let stream = self.stream_for_peer(stream_id)?;
+                    let charged = stream_charge(stream.recv.highest(), offset, data.len());
+                    // Charge the connection window for new bytes only, and
+                    // only once they are known to fit. A refused frame that
+                    // still spent credit would shrink the window until every
+                    // later datagram was rejected as well.
+                    if charged > credit {
+                        return Err(HydraError::FlowControlExceeded);
+                    }
+                    stream.recv.on_stream(offset, &data, fin)?;
+                    stream.recv.drain(stream_id, output);
+                    charged
+                };
+                self.recv_total = self.recv_total.saturating_add(charged);
                 self.maybe_stream_window_update(stream_id);
             }
             Frame::Packet { stream_id, data, .. } => {
-                self.recv_total = self.recv_total.saturating_add(data.len() as u64);
-                let stream = self.stream_for_peer(stream_id)?;
-                stream.recv.on_packet(data.len())?;
+                let credit = self.recv_limit.saturating_sub(self.recv_total);
+                let charged = data.len() as u64;
+                if charged > credit {
+                    return Err(HydraError::FlowControlExceeded);
+                }
+                {
+                    let stream = self.stream_for_peer(stream_id)?;
+                    stream.recv.on_packet(data.len())?;
+                }
                 output.push(Received::Packet { stream_id, data });
+                self.recv_total = self.recv_total.saturating_add(charged);
                 self.maybe_stream_window_update(stream_id);
             }
             Frame::ResetStream {
@@ -465,8 +495,33 @@ impl Mux {
             self.local.max_stream_data,
             locally_initiated,
         );
+        if locally_initiated {
+            self.local_streams = self.local_streams.saturating_add(1);
+        }
         self.streams.insert(stream_id, stream);
         self.open_order.push_back(stream_id);
+    }
+
+    /// Drop a stream from every table and tell the peer, with the byte count
+    /// the stream reached, that it is over.
+    fn retire(&mut self, stream_id: u64) -> Option<u64> {
+        // QUIC requires RESET_STREAM to report how many bytes the stream
+        // reached, so the peer can settle its window.
+        let final_size = self
+            .streams
+            .get(&stream_id)
+            .map_or(0, |stream| stream.send.final_size());
+        let stream = self.streams.remove(&stream_id)?;
+        self.scheduler.retain(|queued| *queued != stream_id);
+        if stream.locally_initiated {
+            self.local_streams = self.local_streams.saturating_sub(1);
+        }
+        self.pending.push_back(Frame::ResetStream {
+            stream_id,
+            error_code: 0,
+            final_size,
+        });
+        Some(stream_id)
     }
 
     fn schedule(&mut self, stream_id: u64) {
@@ -496,36 +551,41 @@ impl Mux {
     }
 
     /// Retire a peer-initiated stream that has nothing buffered, to make room
-    /// for a new one when the stream table is full. Locally initiated streams
-    /// are never evicted: the engine's flow table still points at them.
+    /// for a new one when the stream table is full. When the peer has nothing
+    /// idle, a drained locally initiated stream is retired instead.
     fn evict_idle_stream(&mut self) -> Option<u64> {
         let total = self.open_order.len();
-        let mut scanned = 0;
-        while scanned < total {
+        for _ in 0..total {
             let stream_id = self.open_order.pop_front()?;
-            scanned += 1;
             let idle = self.streams.get(&stream_id).is_some_and(|stream| {
                 !stream.locally_initiated && !stream.send.has_pending() && stream.recv.is_idle()
             });
             if idle {
-                // QUIC requires RESET_STREAM to report how many bytes the
-                // stream reached, so the peer can settle its window.
-                let final_size = self
-                    .streams
-                    .get(&stream_id)
-                    .map_or(0, |stream| stream.send.final_size());
-                if self.streams.remove(&stream_id).is_some() {
-                    self.scheduler.retain(|queued| *queued != stream_id);
-                    self.pending.push_back(Frame::ResetStream {
-                        stream_id,
-                        error_code: 0,
-                        final_size,
-                    });
-                    return Some(stream_id);
-                }
-            } else {
-                self.open_order.push_back(stream_id);
+                return self.retire(stream_id);
             }
+            self.open_order.push_back(stream_id);
+        }
+        self.evict_drained_local_stream()
+    }
+
+    /// Retire the oldest locally initiated stream that is drained and has not
+    /// been finished, so a long-lived tunnel can keep opening flows after
+    /// reaching the peer's `MAX_STREAMS` limit. The engine's flow table entry
+    /// stops being `is_open`, which is how it learns to open a fresh stream.
+    fn evict_drained_local_stream(&mut self) -> Option<u64> {
+        let total = self.open_order.len();
+        for _ in 0..total {
+            let stream_id = self.open_order.pop_front()?;
+            let drained = self.streams.get(&stream_id).is_some_and(|stream| {
+                stream.locally_initiated
+                    && !stream.send.has_pending()
+                    && !stream.send.fin_queued()
+                    && stream.recv.is_idle()
+            });
+            if drained {
+                return self.retire(stream_id);
+            }
+            self.open_order.push_back(stream_id);
         }
         None
     }
@@ -537,6 +597,17 @@ impl Mux {
             .min(self.peer_datagram_size.max(64))
             .max(ENVELOPE_HEADER_LEN + 64);
         size.min(u16::MAX as usize)
+    }
+}
+
+/// Bytes a `STREAM` frame adds to the connection window: only the part that
+/// reaches past the highest offset already charged counts, so a duplicate or an
+/// overlap costs nothing.
+fn stream_charge(highest: u64, offset: u64, length: usize) -> u64 {
+    match offset.checked_add(length as u64) {
+        Some(end) => end.saturating_sub(highest),
+        // Report the overflow as a flow-control violation, not as credit.
+        None => u64::MAX,
     }
 }
 
@@ -804,11 +875,122 @@ mod tests {
     fn the_stream_limit_from_settings_is_enforced() {
         let small = Settings::new(1, 1 << 20, 64 << 10, 1200);
         let mut mux = Mux::new(Role::Client, small);
-        mux.open_local_stream(Priority::Normal).expect("first stream");
+        let stream = mux.open_local_stream(Priority::Normal).expect("first stream");
+        // The stream still holds data, so it cannot be retired for room.
+        mux.send_packet(stream, Priority::Normal, &[0x45; 60])
+            .expect("queue");
         assert_eq!(
             mux.open_local_stream(Priority::Normal),
             Err(HydraError::StreamLimitExceeded)
         );
+    }
+
+    #[test]
+    fn a_drained_local_stream_is_retired_so_a_new_flow_can_open() {
+        // The peer's limit counts streams that are open, not every stream this
+        // endpoint ever opened. Without retiring a drained one, a long-lived
+        // tunnel would run out of streams and silently stop multiplexing.
+        let small = Settings::new(1, 1 << 20, 64 << 10, 1200);
+        let mut client = Mux::new(Role::Client, small);
+        let mut server = Mux::new(Role::Server, small);
+        let mut datagram = Vec::new();
+        let mut events = Vec::new();
+        if let Some(length) = client.poll_datagram(&mut datagram) {
+            server
+                .receive(
+                    frames_region(&datagram[..length]).expect("envelope"),
+                    &mut events,
+                )
+                .expect("settings");
+        }
+        events.clear();
+
+        let first = client.open_local_stream(Priority::Normal).expect("first");
+        client
+            .send_packet(first, Priority::Normal, &[0x45; 60])
+            .expect("queue");
+        // Framing the packet drains the send queue, which is what makes the
+        // stream retirable.
+        assert_eq!(pump(&mut client, &mut server).len(), 1);
+
+        let second = client
+            .open_local_stream(Priority::Normal)
+            .expect("room after retirement");
+        assert_ne!(second, first, "a retired stream is never reused");
+        assert_eq!(client.stream_count(), 1);
+    }
+
+    #[test]
+    fn a_packet_stream_keeps_flowing_past_its_first_window() {
+        // A 1 KiB stream window: without a window update the stream would stall
+        // after eight 120-byte packets, which the engine's data path would hit
+        // within a second of real traffic.
+        let narrow = Settings::new(64, 1 << 20, 1024, 1200);
+        let mut client = Mux::new(Role::Client, narrow);
+        let mut server = Mux::new(Role::Server, narrow);
+        let mut datagram = Vec::new();
+        let mut events = Vec::new();
+        if let Some(length) = client.poll_datagram(&mut datagram) {
+            server
+                .receive(
+                    frames_region(&datagram[..length]).expect("envelope"),
+                    &mut events,
+                )
+                .expect("settings");
+        }
+        events.clear();
+
+        let stream = client.open_local_stream(Priority::Normal).expect("stream");
+        let mut delivered = 0;
+        for _ in 0..40 {
+            client
+                .send_packet(stream, Priority::Normal, &[0x45; 120])
+                .expect("queue");
+            for event in pump(&mut client, &mut server) {
+                if matches!(event, Received::Packet { .. }) {
+                    delivered += 1;
+                }
+            }
+            // Carry the window updates back to the sender.
+            pump(&mut server, &mut client);
+        }
+        assert_eq!(delivered, 40, "the stream kept flowing past its window");
+    }
+
+    #[test]
+    fn refused_frames_do_not_spend_the_connection_window() {
+        // One allowed stream and a 1 KiB connection window. A peer that keeps
+        // sending frames for a stream above the limit must not be able to
+        // exhaust the connection window with them, because that would wedge the
+        // connection for every later frame, valid ones included.
+        let small = Settings::new(1, 1024, 1024, 1200);
+        let mut server = Mux::new(Role::Server, small);
+        let mut events = Vec::new();
+        for _ in 0..12 {
+            let mut bytes = Vec::new();
+            Frame::Packet {
+                stream_id: 400,
+                priority: 1,
+                data: vec![0x45; 120],
+            }
+            .encode(&mut bytes);
+            assert_eq!(
+                server.receive(&bytes, &mut events),
+                Err(HydraError::StreamLimitExceeded)
+            );
+        }
+        assert_eq!(server.recv_total, 0, "refused frames charge nothing");
+        let mut bytes = Vec::new();
+        Frame::Packet {
+            stream_id: 0,
+            priority: 1,
+            data: vec![0x45; 120],
+        }
+        .encode(&mut bytes);
+        server
+            .receive(&bytes, &mut events)
+            .expect("the connection still accepts data");
+        assert_eq!(events.len(), 1);
     }
 
     #[test]

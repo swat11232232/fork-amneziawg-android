@@ -51,6 +51,10 @@ const HYDRA_CAPABILITY_PING: Duration = Duration::from_secs(10);
 // ... and demoted to plain traffic when it stops answering in HYDRA at all,
 // which is what a peer restarted as a stock server looks like.
 const HYDRA_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(30);
+// The per-peer flow table only accelerates the 5-tuple to stream lookup. A
+// tunnel that sees millions of short-lived flows would otherwise grow it until
+// the process dies, so it is bounded and simply rebuilt when it fills.
+const HYDRA_FLOW_TABLE_LIMIT: usize = 4096;
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -175,6 +179,9 @@ impl PeerHydra {
             Some(stream_id) if self.mux.is_open(stream_id) => stream_id,
             _ => match self.mux.open_local_stream(priority) {
                 Ok(stream_id) => {
+                    if self.flows.len() >= HYDRA_FLOW_TABLE_LIMIT {
+                        self.flows.clear();
+                    }
                     self.flows.insert(key, stream_id);
                     stream_id
                 }

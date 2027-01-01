@@ -10,7 +10,7 @@
 //!   and never reassembled across datagrams.
 //!
 //! Both kinds are charged against the same byte budget (`sent` on the sender,
-//! `received` on the receiver), which is what makes the window arithmetic
+//! `highest` on the receiver), which is what makes the window arithmetic
 //! identical for a media flow and a control byte stream.
 
 use super::frame::{self, Frame};
@@ -74,6 +74,12 @@ impl SendStream {
 
     pub(crate) fn has_pending(&self) -> bool {
         !self.queue.is_empty()
+    }
+
+    /// True once a `FIN` has been queued, after which the stream may not be
+    /// retired underneath the peer.
+    pub(crate) fn fin_queued(&self) -> bool {
+        self.fin_queued
     }
 
     /// Queue one inner IP packet. Atomic: it is either framed whole or not at
@@ -296,13 +302,13 @@ pub(crate) struct RecvStream {
     next: u64,
     /// Out-of-order data, keyed by its starting offset.
     chunks: BTreeMap<u64, Vec<u8>>,
-    /// Total bytes accepted, which is what the advertised window bounds.
-    received: u64,
-    /// Bytes handed to the application.
-    consumed: u64,
+    /// Highest offset the window has been charged for. `STREAM` frames charge
+    /// their end offset, so duplicates and overlaps are free; `PACKET` frames
+    /// have no offsets and charge their length.
+    highest: u64,
     /// Largest absolute limit this half has advertised.
     limit: u64,
-    /// Window size, i.e. how far ahead of `consumed` the limit runs.
+    /// Window size, i.e. how far ahead of `highest` the advertised limit runs.
     window: u64,
     final_size: Option<u64>,
     reset: Option<u64>,
@@ -314,8 +320,7 @@ impl RecvStream {
         Self {
             next: 0,
             chunks: BTreeMap::new(),
-            received: 0,
-            consumed: 0,
+            highest: 0,
             limit: window,
             window,
             final_size: None,
@@ -335,7 +340,11 @@ impl RecvStream {
         let end = offset
             .checked_add(length)
             .ok_or(HydraError::FlowControlExceeded)?;
-        if end > self.limit || self.received.saturating_add(length) > self.limit {
+        // The window bounds the highest offset seen, exactly as in RFC 9000
+        // §4.1. Charging raw bytes instead would make a retransmitted or
+        // overlapping frame spend the window twice and, eventually, kill the
+        // stream for data the peer has already sent.
+        if end > self.limit {
             return Err(HydraError::FlowControlExceeded);
         }
         if let Some(final_size) = self.final_size {
@@ -349,7 +358,7 @@ impl RecvStream {
                 _ => self.final_size = Some(end),
             }
         }
-        self.received = self.received.saturating_add(length);
+        self.highest = self.highest.max(end);
         if self.reset.is_some() || length == 0 {
             return Ok(());
         }
@@ -360,13 +369,22 @@ impl RecvStream {
     }
 
     /// Accept one `PACKET` frame: no offsets, no reassembly, credit only.
+    ///
+    /// A packet is unique by construction, so it always advances the charged
+    /// offset by its own length.
     pub(crate) fn on_packet(&mut self, length: usize) -> Result<(), HydraError> {
-        let length = length as u64;
-        if self.received.saturating_add(length) > self.limit {
+        let end = self.highest.saturating_add(length as u64);
+        if end > self.limit {
             return Err(HydraError::FlowControlExceeded);
         }
-        self.received = self.received.saturating_add(length);
+        self.highest = end;
         Ok(())
+    }
+
+    /// Highest offset this half has been charged for, i.e. what the window and
+    /// the connection's window must stay ahead of.
+    pub(crate) fn highest(&self) -> u64 {
+        self.highest
     }
 
     /// Merge a chunk into the reassembly buffer, trimming overlaps so a
@@ -411,7 +429,6 @@ impl RecvStream {
             let length = chunk.len() as u64;
             next = next.saturating_add(length);
             self.next = next;
-            self.consumed = self.consumed.saturating_add(length);
             let fin = self.final_size == Some(self.next);
             output.push(Received::Bytes {
                 stream_id,
@@ -425,12 +442,18 @@ impl RecvStream {
         }
     }
 
-    /// Replenish the window once half of it has been consumed.
+    /// Replenish the window once half of it has been charged.
+    ///
+    /// The rule counts the highest offset charged, not the bytes the
+    /// application has consumed: `PACKET` frames carry no offsets, so a
+    /// consumption-based rule would never advertise anything back for the
+    /// streams that carry the tunnel's actual IP traffic, and they would stall
+    /// at their first window for good.
     pub(crate) fn take_window_update(&mut self) -> Option<u64> {
-        if self.limit.saturating_sub(self.consumed) >= self.window / 2 {
+        if self.limit.saturating_sub(self.highest) >= self.window / 2 {
             return None;
         }
-        let limit = self.consumed.saturating_add(self.window);
+        let limit = self.highest.saturating_add(self.window);
         if limit <= self.limit {
             return None;
         }
@@ -672,21 +695,38 @@ mod tests {
     }
 
     #[test]
-    fn the_window_is_replenished_by_the_half_window_rule() {
+    fn a_packet_stream_replenishes_its_window() {
+        // `PACKET` frames carry no offsets, so the application consuming them
+        // never moves a byte cursor. The window still has to open up as it
+        // fills, otherwise a packet stream stalls at its first window and the
+        // engine's data path stops for good.
         let mut recv = RecvStream::new(1024);
-        let mut send_window = recv.limit;
-        for _ in 0..64 {
-            recv.on_packet(8).expect("packet fits");
-            assert_eq!(recv.take_window_update(), None);
-            send_window = recv.limit;
+        let mut updates = 0;
+        for _ in 0..300 {
+            recv.on_packet(8)
+                .expect("a packet stream never stalls on its first window");
+            if recv.take_window_update().is_some() {
+                updates += 1;
+            }
         }
-        assert_eq!(send_window, 1024);
+        assert_eq!(recv.highest(), 2400);
+        assert!(updates >= 2, "the window is replenished as it fills: {updates}");
+        assert!(recv.limit >= recv.highest());
+    }
 
-        // Consume half of the window and the receiver advertises more.
-        recv.consumed = 700;
-        let updated = recv.take_window_update().expect("window update");
-        assert!(updated > 1024);
-        assert_eq!(recv.take_window_update(), None);
+    #[test]
+    fn duplicate_and_overlapping_stream_data_is_charged_once() {
+        let mut recv = RecvStream::new(1024);
+        recv.on_stream(0, &[7u8; 512], false).expect("first half");
+        // The same range again, and a range that partly overlaps it, must both
+        // be free: charging them would spend a window the peer already paid.
+        recv.on_stream(0, &[7u8; 512], false).expect("duplicate");
+        recv.on_stream(256, &[7u8; 512], false).expect("overlap");
+        assert_eq!(recv.highest(), 768);
+        // Half of the window is now charged, so the update is already due.
+        assert!(recv.take_window_update().is_some());
+        recv.on_stream(768, &[7u8; 256], false)
+            .expect("the rest fits in the new window");
     }
 
     #[test]
