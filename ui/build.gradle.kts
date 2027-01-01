@@ -50,7 +50,9 @@ android {
         }
         debug {
             applicationIdSuffix = ".debug"
-            versionNameSuffix = "-debug"
+            // No versionNameSuffix: the debug line's full version
+            // ("3.2.0-debug") is set on the variant outputs below, since
+            // a suffix can only append to the release versionName.
         }
         create("googleplay") {
             initWith(getByName("release"))
@@ -64,6 +66,23 @@ android {
         disable += "LongLogTag"
         warning += "MissingTranslation"
         warning += "ImpliedQuantity"
+    }
+}
+
+// Debug version line: 3.2.0 (code 3200), ahead of the release train in
+// gradle.properties (3.1.9 / code 17). Set on variant outputs because
+// build-type suffixes can only append to the defaultConfig version.
+// applicationIdSuffix ".debug" above keeps the debug install parallel to
+// release. Bump name+code together for the next debug line; when the
+// release train reaches 3.2.0, raise gradle.properties and retire this.
+androidComponents {
+    onVariants { variant ->
+        if (variant.buildType == "debug") {
+            variant.outputs.forEach { output ->
+                output.versionName.set("3.2.0-debug")
+                output.versionCode.set(3200)
+            }
+        }
     }
 }
 
