@@ -820,7 +820,7 @@ fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAdd
             // family-specific layout is in-bounds by construction.
             let addr = unsafe { &*base.cast::<libc::sockaddr_in>() };
             Some(SocketAddr::V4(std::net::SocketAddrV4::new(
-                Ipv4Addr::from(addr.sin_addr.s_addr.to_be_bytes()),
+                Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes()),
                 u16::from_be(addr.sin_port),
             )))
         }
