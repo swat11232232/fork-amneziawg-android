@@ -47,6 +47,11 @@ const HYDRA_MAX_PAYLOAD: usize = 1152;
 /// this, new packets are dropped (inner TCP retransmits) instead of
 /// buffering without bound behind a stalled peer.
 const HYDRA_MAX_OUTBOUND_BACKLOG: usize = 8 * 1024 * 1024;
+/// How long a peer may take to answer the HYDRA probe before the engine
+/// concludes it does not speak HYDRA and stays raw for the session.
+/// Traffic flows raw throughout the window, so a long window costs
+/// nothing but a few retransmitted probe bytes toward stock peers.
+const HYDRA_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -54,9 +59,10 @@ struct PeerRuntime {
     allowed_ips: Vec<IpPrefix>,
     amnezia: Amnezia3Config,
     tunnel: Tunn,
-    // HYDRA multiplexing state, present only for peers whose config opts
-    // in (`Hydra = true`, both ends must agree). `None` keeps the stock
-    // raw path.
+    // HYDRA multiplexing state. Built in and negotiated per peer by an
+    // in-band probe: `Some` while probing or activated, `None` once the
+    // probe window closed unanswered (stock peer, raw path forever this
+    // session) - see `PeerHydra`.
     hydra: Option<PeerHydra>,
 }
 
@@ -66,10 +72,26 @@ struct PeerRuntime {
 /// `wrap_hydra_packet`), so the surrounding tunnel authenticates and
 /// encrypts them and peer demultiplexing by WireGuard header is
 /// untouched.
+///
+/// Negotiation is in-band and probe-based, mirroring the classic ECN
+/// fallback playbook (RFC 3168 section 6.1.1.1): while `activated` is
+/// false, traffic flows raw and a one-byte probe rides a side stream;
+/// the first valid HYDRA datagram back activates HYDRA for sending.
+/// If the probe window closes unanswered the timer drops this state
+/// and the raw path carries the session - stock AmneziaWG peers
+/// therefore work untouched, with no config flag to mismatch.
 struct PeerHydra {
     conn: HydraConnection,
     send_stream: u64,
     recv_stream: u64,
+    /// Side stream carrying the one-byte negotiation probe.
+    probe_stream: u64,
+    /// True once the peer answered in HYDRA (any valid datagram):
+    /// outbound inner packets ride the send stream instead of raw.
+    activated: bool,
+    /// Probe deadline, armed by the first outbound packet; expiry
+    /// without activation drops this state (see `update_timers`).
+    probe_deadline: Option<Instant>,
     /// Representative source address for shim packets: the network
     /// address of one of the peer's allowed prefixes, so awgtun's inner
     /// source check and the engine's allowed-IPs check both accept the
@@ -92,6 +114,7 @@ fn new_peer_hydra(is_client: bool, allowed_ips: &[IpPrefix]) -> Option<PeerHydra
     config.connection_credit = 16 * 1024 * 1024;
     let mut conn = HydraConnection::new(config).ok()?;
     let send_stream = conn.open_uni().ok()?;
+    let probe_stream = conn.open_uni().ok()?;
     // The peer's first unidirectional stream sits in the opposite
     // quadrant (client uni IDs start at 2, server uni IDs at 3); both
     // ends run this same construction, so the ID is a known constant.
@@ -106,6 +129,9 @@ fn new_peer_hydra(is_client: bool, allowed_ips: &[IpPrefix]) -> Option<PeerHydra
         conn,
         send_stream,
         recv_stream,
+        probe_stream,
+        activated: false,
+        probe_deadline: None,
         shim_src,
         outbound: VecDeque::new(),
         inbound: Vec::new(),
@@ -202,14 +228,13 @@ impl EngineRecord {
                 peer_index,
                 prefix,
             }));
-            // The endpoint heuristic picks the HYDRA role: a peer we
-            // dial (config endpoint present) is the client side of the
-            // stream-ID quadrants; a listening peer is the server side.
-            let hydra = if peer_config.hydra {
-                new_peer_hydra(peer_config.endpoint.is_some(), &allowed_ips)
-            } else {
-                None
-            };
+            // HYDRA is built into the engine and always negotiated
+            // in-band (probe + raw fallback), so every peer starts with
+            // probing state; no config flag can mismatch the two ends.
+            // The endpoint heuristic picks the stream-quadrant role: a
+            // peer we dial (config endpoint present) is the client
+            // side; a listening peer is the server side.
+            let hydra = new_peer_hydra(peer_config.endpoint.is_some(), &allowed_ips);
             peers.push(PeerRuntime {
                 public_key: peer_config.public_key,
                 endpoint: peer_config.endpoint,
@@ -797,10 +822,11 @@ async fn write_tun_packet(
     }
 }
 
-// Peers whose config opts into HYDRA (`crate::hydra`, `Hydra = true` on
-// both ends) take the multiplexed path instead: `encapsulate_hydra`
-// frames the inner packet into the peer's HYDRA stream and encapsulates
-// the resulting HYDRA packets. Stock peers keep the raw path below.
+// HYDRA (`crate::hydra`) is built in and negotiated per peer: once a
+// peer answers the probe, its inner packets take the multiplexed path
+// in `encapsulate_hydra`. Until then - and forever for stock
+// AmneziaWG peers - the raw path below carries them, with only the
+// one-byte probe riding along on a side stream.
 fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &mut [u8]) -> Vec<NetworkPacket> {
     let Some(destination) = Tunn::dst_address(packet) else {
         return Vec::new();
@@ -811,8 +837,24 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
         return Vec::new();
     };
     let peer = &mut state.peers[peer_index];
-    if peer.hydra.is_some() {
+    let activated = peer.hydra.as_ref().is_some_and(|hydra| hydra.activated);
+    if activated {
         return encapsulate_hydra(peer, packet, output);
+    }
+    let mut packets = Vec::new();
+    if peer.hydra.is_some() {
+        // Probing: arm the deadline and write the one-byte probe on
+        // first use (HYDRA's own retransmission resends it until the
+        // peer ACKs), then flush whatever HYDRA packs now. The inner
+        // packet itself still takes the raw path below, so a stock
+        // peer sees a perfectly ordinary tunnel throughout.
+        if let Some(hydra) = peer.hydra.as_mut() {
+            if hydra.probe_deadline.is_none() {
+                hydra.probe_deadline = Some(Instant::now() + HYDRA_PROBE_TIMEOUT);
+                let _ = hydra.conn.write(hydra.probe_stream, &[1]);
+            }
+        }
+        packets = pump_hydra_packets(peer, output);
     }
     let endpoint = peer.endpoint;
     match peer.tunnel.encapsulate(packet, output) {
@@ -820,9 +862,10 @@ fn encapsulate_packet(state: &Arc<Mutex<EngineState>>, packet: &[u8], output: &m
             let packet = Bytes::copy_from_slice(packet);
             let mut queued = drain_peer_queue(&mut peer.tunnel);
             queued.push(packet);
-            network_packets(endpoint, queued)
+            packets.extend(network_packets(endpoint, queued));
+            packets
         }
-        _ => Vec::new(),
+        _ => packets,
     }
 }
 
@@ -1031,38 +1074,50 @@ fn encapsulate_hydra(peer: &mut PeerRuntime, packet: &[u8], output: &mut [u8]) -
     pump_hydra_outbound(peer, output)
 }
 
-/// Move framed inner packets into HYDRA as credit allows, pack HYDRA
-/// packets, shim-wrap and encapsulate each into a WireGuard datagram.
-/// The HYDRA borrow and the tunnel borrow touch disjoint `PeerRuntime`
-/// fields, so they coexist in this loop.
+/// Move framed inner packets into HYDRA as credit allows, then pack
+/// and encapsulate via `pump_hydra_packets`. The HYDRA borrow and the
+/// tunnel borrow touch disjoint `PeerRuntime` fields, so they coexist
+/// in the packing loop.
 fn pump_hydra_outbound(peer: &mut PeerRuntime, output: &mut [u8]) -> Vec<NetworkPacket> {
+    // `write` is all-or-nothing: chunk by the currently sendable room,
+    // and only dequeue what the write accepted.
+    {
+        let Some(hydra) = peer.hydra.as_mut() else {
+            return Vec::new();
+        };
+        loop {
+            let sendable = hydra
+                .conn
+                .sendable_bytes(hydra.send_stream)
+                .min(hydra.outbound.len());
+            if sendable == 0 {
+                break;
+            }
+            let accepted = {
+                let contiguous = hydra.outbound.make_contiguous();
+                hydra
+                    .conn
+                    .write(hydra.send_stream, &contiguous[..sendable])
+                    .is_ok()
+            };
+            if !accepted {
+                break;
+            }
+            hydra.outbound.drain(..sendable);
+        }
+    }
+    pump_hydra_packets(peer, output)
+}
+
+/// Pack whatever HYDRA currently has - data, ACKs, armed
+/// retransmissions, the negotiation probe - into shim-wrapped
+/// WireGuard datagrams.
+fn pump_hydra_packets(peer: &mut PeerRuntime, output: &mut [u8]) -> Vec<NetworkPacket> {
     let mut packets = Vec::new();
     let endpoint = peer.endpoint;
     let Some(hydra) = peer.hydra.as_mut() else {
         return packets;
     };
-    // `write` is all-or-nothing: chunk by the currently sendable room,
-    // and only dequeue what the write accepted.
-    loop {
-        let sendable = hydra
-            .conn
-            .sendable_bytes(hydra.send_stream)
-            .min(hydra.outbound.len());
-        if sendable == 0 {
-            break;
-        }
-        let accepted = {
-            let contiguous = hydra.outbound.make_contiguous();
-            hydra
-                .conn
-                .write(hydra.send_stream, &contiguous[..sendable])
-                .is_ok()
-        };
-        if !accepted {
-            break;
-        }
-        hydra.outbound.drain(..sendable);
-    }
     while let Some(mut hydra_packet) = hydra.conn.next_packet(HYDRA_MAX_PAYLOAD) {
         wrap_hydra_packet(hydra.shim_src, &mut hydra_packet);
         match peer.tunnel.encapsulate(&hydra_packet, output) {
@@ -1126,6 +1181,11 @@ fn feed_hydra(peer: &mut PeerRuntime, hydra_packet: &[u8], tunnel_packets: &mut 
     if hydra.conn.on_datagram(hydra_packet).is_err() {
         return;
     }
+    // Any well-formed HYDRA datagram proves the peer runs the built-in
+    // path (a stock peer never produces shim packets): switch this
+    // peer to HYDRA for sending too. Until now its inner packets may
+    // also have arrived raw; the streams supersede that direction.
+    hydra.activated = true;
     let recv_stream = hydra.recv_stream;
     let mut tmp = [0u8; 8192];
     loop {
@@ -1290,7 +1350,18 @@ fn update_timers(
             queued.push(packet);
             packets.extend(network_packets(endpoint, queued));
         }
-        if peer.hydra.is_some() {
+        let hydra_expired = peer.hydra.as_ref().is_some_and(|hydra| {
+            !hydra.activated
+                && hydra
+                    .probe_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+        });
+        if hydra_expired {
+            // The probe window closed unanswered: this peer does not
+            // speak HYDRA (stock AmneziaWG). Drop the state; the raw
+            // path carries the session from here on.
+            peer.hydra = None;
+        } else if peer.hydra.is_some() {
             // HYDRA loss-recovery backstop tick plus a drain pass:
             // retransmits and ACKs generated since the last pump leave
             // now, and framed bytes that gained flow-control credit

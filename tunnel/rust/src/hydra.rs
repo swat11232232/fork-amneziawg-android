@@ -62,16 +62,19 @@
 //!
 //! ## Engine seam
 //!
-//! The engine (`engine.rs`) runs HYDRA *inside* the AWG tunnel for peers
-//! whose config sets `Hydra = true` (both ends must agree): inner IP
+//! The engine (`engine.rs`) runs HYDRA *inside* the AWG tunnel, built
+//! in and always on: inner IP
 //! packets are length-prefixed (to keep message boundaries inside the
 //! byte stream) into a per-peer HYDRA stream via
 //! [`HydraConnection::write`], and the resulting HYDRA packets become
 //! WireGuard inner payloads behind a minimal fake-IP shim - awgtun's
 //! decapsulate only hands back payloads that parse as IP packets. The
 //! surrounding tunnel authenticates and encrypts every HYDRA packet, and
-//! Titanium paces the outer datagrams as usual. Stock peers keep the raw
-//! path unchanged.
+//! Titanium paces the outer datagrams as usual. Negotiation is in-band
+//! and probe-based - traffic flows raw until the peer answers a probe
+//! stream byte, then switches; silence falls back to raw for the
+//! session - so stock AmneziaWG peers keep working untouched and no
+//! config flag exists to mismatch between the ends.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

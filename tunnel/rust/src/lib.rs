@@ -8,10 +8,10 @@ mod config;
 #[allow(dead_code)]
 mod crypto;
 mod engine;
-// HYDRA stream multiplexing, wired into the engine for peers whose
-// config sets `Hydra = true` (both ends must agree); stock peers keep
-// the raw AWG path. The allow covers the API surface the engine does
-// not use yet (bidirectional streams, resets, GOAWAY).
+// HYDRA stream multiplexing, built into the engine and negotiated
+// per peer by an in-band probe (raw fallback for stock peers). The
+// allow covers the API surface the engine does not use yet
+// (bidirectional streams, resets, GOAWAY).
 #[allow(dead_code)]
 mod hydra;
 mod jni;

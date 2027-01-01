@@ -74,10 +74,6 @@ pub(crate) struct PeerConfig {
     pub(crate) allowed_ips: Vec<IpPrefix>,
     pub(crate) keepalive: Option<u16>,
     pub(crate) keepalive_range: Option<U32Range>,
-    /// Opt this peer into HYDRA multiplexing (see `crate::hydra`): inner IP
-    /// packets are framed into HYDRA streams instead of being sent raw.
-    /// Both ends must set it; stock peers never see HYDRA framing.
-    pub(crate) hydra: bool,
 }
 
 pub(crate) struct ParsedConfig {
@@ -179,7 +175,6 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                 allowed_ips: Vec::new(),
                 keepalive: None,
                 keepalive_range: None,
-                hydra: false,
             });
             continue;
         }
@@ -217,11 +212,6 @@ pub(crate) fn parse_userspace_config(input: &str) -> Result<ParsedConfig, String
                     }
                 }
                 "protocol_version" if value == "1" => {}
-                "hydra" => {
-                    peer.hydra = value
-                        .parse::<bool>()
-                        .map_err(|_| "invalid Hydra flag".to_owned())?;
-                }
                 _ => return Err("unsupported peer userspace setting".to_owned()),
             }
             continue;
