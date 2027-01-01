@@ -1135,6 +1135,32 @@ fn update_timers(
                 rtt_ms: rtt,
             });
         }
+        // Once awgtun has given up on a peer, `update_timers` can never make
+        // progress again: the expired-handshake check short-circuits before
+        // the rekey/keepalive logic and returns `ConnectionExpired` on every
+        // tick, and only `encapsulate`/`format_handshake_initiation` clear
+        // that state. Upstream's device answers the error by shutting the
+        // peer endpoint down; this engine shares its UDP sockets and cannot
+        // do that per peer, and ignoring the error leaves an idle tunnel
+        // dead indefinitely — no keepalive, no rekey, no handshake until the
+        // next TUN packet happens to arrive. Restart the handshake here
+        // instead, one timer tick after the expiry was detected: exactly the
+        // recovery the next outbound packet would have triggered.
+        if peer.tunnel.is_expired() {
+            if let TunnResult::WriteToNetwork(packet) =
+                peer.tunnel.format_handshake_initiation(output, true)
+            {
+                eprintln!(
+                    "[awg-rust] peer {} handshake expired; restarting it from the timer task",
+                    encode_hex(&peer.public_key)
+                );
+                let packet = Bytes::copy_from_slice(packet);
+                let mut queued = drain_peer_queue(&mut peer.tunnel);
+                queued.push(packet);
+                packets.extend(network_packets(endpoint, queued));
+            }
+            continue;
+        }
         if let TunnResult::WriteToNetwork(packet) = peer.tunnel.update_timers(output) {
             let packet = Bytes::copy_from_slice(packet);
             let mut queued = drain_peer_queue(&mut peer.tunnel);
