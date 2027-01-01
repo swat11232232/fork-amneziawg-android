@@ -458,8 +458,16 @@ impl TitaniumController {
                 // The drain measured the path at its emptiest: adopt its
                 // minimum instead of discarding the estimate and accepting
                 // the next (possibly re-queued) sample as the new minimum.
-                self.min_rtt = self.probe_rtt_min_rtt.take();
-                self.min_rtt_updated = now;
+                // If no sample arrived during the drain (an idle peer
+                // produces none), keep the previous estimate and its
+                // timestamp rather than discarding it to `None`: the next
+                // sample would then become the minimum unconditionally,
+                // queue included, and the expiry would stay pending so
+                // ProbeRTT is retried on a later tick.
+                if let Some(drained_min_rtt) = self.probe_rtt_min_rtt.take() {
+                    self.min_rtt = Some(drained_min_rtt);
+                    self.min_rtt_updated = now;
+                }
                 self.last_round = now;
                 self.update_rates();
                 return;
@@ -1087,6 +1095,24 @@ mod tests {
         controller.tick(entry + PROBE_RTT_DURATION);
         assert_eq!(controller.state, TitaniumState::ProbeBw);
         assert_eq!(controller.min_rtt, Some(Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn probe_rtt_exit_without_a_drain_sample_keeps_the_previous_min_rtt() {
+        let now = Instant::now();
+        let mut controller = TitaniumController::new(now);
+        controller.on_rtt(Duration::from_millis(20), now);
+        let entry = now + MIN_RTT_WINDOW + Duration::from_millis(1);
+        controller.tick(entry);
+        assert_eq!(controller.state, TitaniumState::ProbeRtt);
+
+        // No RTT sample arrives during the drain (an idle peer): exiting
+        // ProbeRTT must not discard the only propagation-delay estimate
+        // to `None`, where the next (possibly queued) sample would be
+        // adopted as the minimum unconditionally.
+        controller.tick(entry + PROBE_RTT_DURATION);
+        assert_eq!(controller.state, TitaniumState::ProbeBw);
+        assert_eq!(controller.min_rtt, Some(Duration::from_millis(20)));
     }
 
     #[test]

@@ -38,6 +38,15 @@ const COOKIE_REPLY_SIZE: usize = 64;
 // shared limiter retains the same effective budget.
 const HANDSHAKE_RATE_LIMIT: u64 = 200;
 const TIMER_TICK: Duration = Duration::from_millis(200);
+/// Upper bound for joining the engine (and RPC server) task during stop.
+/// Teardown runs on the JNI thread that Android's VPN shutdown depends on,
+/// so a wedged task must not wedge `awgTurnOff` forever; after this wait
+/// the runtime shutdown below force-stops whatever is left instead.
+const STOP_TASK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause before retrying a failed UDP receive. A transient datagram error
+/// must not finish the receive task, because the engine treats any
+/// finished data-path task as fatal to the whole session.
+const UDP_RECV_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 struct PeerRuntime {
     public_key: [u8; 32],
@@ -299,11 +308,21 @@ impl EngineRecord {
         let runtime = self.runtime.lock().take();
         let task = self.task.lock().take();
         if let Some(runtime) = runtime {
+            // Both joins are bounded: block_on(task) with no timeout waits
+            // forever on a wedged task, and this thread is the one Android
+            // VPN teardown is waiting on, so a hang here leaves the TUN
+            // interface (and its key icon) up indefinitely. On timeout the
+            // join handle is dropped (detaching the task) and the
+            // shutdown_timeout below force-stops the runtime instead.
             if let Some(rpc_server) = rpc_server {
-                runtime.block_on(rpc_server.shutdown());
+                let _ = runtime.block_on(async move {
+                    let _ = time::timeout(STOP_TASK_TIMEOUT, rpc_server.shutdown()).await;
+                });
             }
             if let Some(task) = task {
-                let _ = runtime.block_on(task);
+                let _ = runtime.block_on(async move {
+                    let _ = time::timeout(STOP_TASK_TIMEOUT, task).await;
+                });
             }
             runtime.shutdown_timeout(Duration::from_secs(2));
         }
@@ -613,9 +632,30 @@ async fn network_to_tun(
 ) -> io::Result<()> {
     input.resize(MAX_PACKET_SIZE, 0);
     output.resize(MAX_PACKET_SIZE, 0);
+    let mut logged_tun_write_error = false;
 
     loop {
-        let (read, source) = socket.recv_from(&mut input[..]).await?;
+        // A transient receive error (e.g. ENOMEM under load) is datagram
+        // loss, not a dead socket: send errors already degrade to a dropped
+        // datagram in send_single, and finishing this task on a receive
+        // error would tear down the whole session via run_engine's select.
+        // Back off briefly and retry instead of propagating with `?`.
+        let (read, source) = match socket.recv_from(&mut input[..]).await {
+            Ok(received) => received,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                eprintln!("[awg-rust] UDP receive failed ({error}); backing off and retrying");
+                tokio::time::sleep(UDP_RECV_ERROR_BACKOFF).await;
+                continue;
+            }
+        };
         let actions = decapsulate_packet(&state, source, &input[..read], &mut output[..]);
 
         if !actions.tunnel.is_empty() {
@@ -629,7 +669,21 @@ async fn network_to_tun(
         send_network_packets(&sockets, actions.network).await;
 
         for packet in actions.tunnel {
-            write_tun_packet(&tun, &tun_write_lock, &packet).await?;
+            // A packet the TUN rejects (larger than the interface MTU, a
+            // partial write) is dropped, not fatal: upstream awgtun's
+            // device ignores its TUN write result for the same reason. One
+            // bad inbound packet must not finish this task and with it the
+            // whole session. Log once per failure streak to avoid flooding
+            // logcat if the descriptor itself is gone.
+            match write_tun_packet(&tun, &tun_write_lock, &packet).await {
+                Ok(()) => logged_tun_write_error = false,
+                Err(error) => {
+                    if !logged_tun_write_error {
+                        eprintln!("[awg-rust] dropping inbound packet rejected by TUN: {error}");
+                        logged_tun_write_error = true;
+                    }
+                }
+            }
         }
     }
 }
