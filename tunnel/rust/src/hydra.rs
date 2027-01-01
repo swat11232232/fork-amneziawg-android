@@ -88,7 +88,7 @@ pub struct HydraStats {
 /// (non-first IP fragments, ICMP); `marker` then holds the ICMP identifier or
 /// the IP identification field, so fragments of one datagram stay together in
 /// one FIFO stream. The all-zero key (version 0) is the default stream.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FlowKey {
     version: u8,
     protocol: u8,
@@ -97,6 +97,22 @@ struct FlowKey {
     src_port: u16,
     dst_port: u16,
     marker: u16,
+}
+
+impl Default for FlowKey {
+    /// The default/control stream's key: version 0 marks it as unclassified.
+    /// (`IpAddr` has no `Default`, hence the manual impl.)
+    fn default() -> Self {
+        Self {
+            version: 0,
+            protocol: 0,
+            src: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            dst: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            src_port: 0,
+            dst_port: 0,
+            marker: 0,
+        }
+    }
 }
 
 #[derive(Debug)]
