@@ -1,4 +1,4 @@
-# ⚠️ Code has been realized with Claude Fable
+# ⚠️ Code has been realized with Claude Opus
 
 # Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg)
 
