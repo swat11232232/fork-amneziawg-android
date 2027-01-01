@@ -61,6 +61,12 @@ struct Slot {
     key: [AtomicU64; 4],
     address_hi: AtomicU64,
     address_lo: AtomicU64,
+    // The packed address alone cannot distinguish an IPv4 endpoint from a
+    // genuine IPv6 endpoint in the IPv4-mapped range (`::ffff:a.b.c.d`), so
+    // the family travels with it: consumers key per-endpoint state (the
+    // Titanium controller, the RPC view) by the exact `SocketAddr`, and a
+    // family flip would orphan the feedback for a peer.
+    address_is_ipv4: AtomicU32,
     port: AtomicU32,
     rx_bytes: AtomicU64,
     loss: AtomicU32,
@@ -74,6 +80,7 @@ impl Slot {
             key: std::array::from_fn(|_| AtomicU64::new(0)),
             address_hi: AtomicU64::new(0),
             address_lo: AtomicU64::new(0),
+            address_is_ipv4: AtomicU32::new(0),
             port: AtomicU32::new(0),
             rx_bytes: AtomicU64::new(0),
             loss: AtomicU32::new(0),
@@ -96,9 +103,11 @@ impl Slot {
         for (slot, value) in self.key.iter().zip(key) {
             slot.store(value, Ordering::Relaxed);
         }
-        let (address_hi, address_lo) = pack_address(sample.endpoint.ip());
+        let (address_hi, address_lo, address_is_ipv4) = pack_address(sample.endpoint.ip());
         self.address_hi.store(address_hi, Ordering::Relaxed);
         self.address_lo.store(address_lo, Ordering::Relaxed);
+        self.address_is_ipv4
+            .store(u32::from(address_is_ipv4), Ordering::Relaxed);
         self.port
             .store(u32::from(sample.endpoint.port()), Ordering::Relaxed);
         self.rx_bytes.store(sample.rx_bytes, Ordering::Relaxed);
@@ -127,6 +136,7 @@ impl Slot {
         ];
         let address_hi = self.address_hi.load(Ordering::Relaxed);
         let address_lo = self.address_lo.load(Ordering::Relaxed);
+        let address_is_ipv4 = self.address_is_ipv4.load(Ordering::Relaxed);
         let port = self.port.load(Ordering::Relaxed);
         let rx_bytes = self.rx_bytes.load(Ordering::Relaxed);
         let loss = self.loss.load(Ordering::Relaxed);
@@ -142,7 +152,10 @@ impl Slot {
 
         Some(RawPacingSample {
             public_key: unpack_key(key),
-            endpoint: SocketAddr::new(unpack_address(address_hi, address_lo), port as u16),
+            endpoint: SocketAddr::new(
+                unpack_address(address_hi, address_lo, address_is_ipv4 != 0),
+                port as u16,
+            ),
             rx_bytes,
             loss: f32::from_bits(loss),
             rtt_ms: (rtt_ms != NO_RTT).then_some(rtt_ms),
@@ -282,26 +295,32 @@ fn unpack_key(key: [u64; 4]) -> [u8; 32] {
 /// Pack an IP address into two atomics in one canonical 16-byte form: IPv4
 /// endpoints are stored IPv4-mapped, so a single pair of fields covers both
 /// families and a roaming peer keeps its identity when the family changes.
-fn pack_address(address: IpAddr) -> (u64, u64) {
-    let octets = match address {
-        IpAddr::V4(address) => address.to_ipv6_mapped().octets(),
-        IpAddr::V6(address) => address.octets(),
+/// The family is returned alongside: the packed bytes alone cannot tell an
+/// IPv4 endpoint from a genuine IPv6 endpoint in the IPv4-mapped range, and
+/// unpacking those as IPv4 would change the `SocketAddr` consumers key on.
+fn pack_address(address: IpAddr) -> (u64, u64, bool) {
+    let (octets, is_ipv4) = match address {
+        IpAddr::V4(address) => (address.to_ipv6_mapped().octets(), true),
+        IpAddr::V6(address) => (address.octets(), false),
     };
     let mut hi = [0u8; 8];
     hi.copy_from_slice(&octets[..8]);
     let mut lo = [0u8; 8];
     lo.copy_from_slice(&octets[8..]);
-    (u64::from_le_bytes(hi), u64::from_le_bytes(lo))
+    (u64::from_le_bytes(hi), u64::from_le_bytes(lo), is_ipv4)
 }
 
-fn unpack_address(hi: u64, lo: u64) -> IpAddr {
+fn unpack_address(hi: u64, lo: u64, is_ipv4: bool) -> IpAddr {
     let mut octets = [0u8; 16];
     octets[..8].copy_from_slice(&hi.to_le_bytes());
     octets[8..].copy_from_slice(&lo.to_le_bytes());
-    let address = Ipv6Addr::from(octets);
-    address
-        .to_ipv4_mapped()
-        .map_or(IpAddr::V6(address), |v4: Ipv4Addr| IpAddr::V4(v4))
+    if is_ipv4 {
+        let mut address = [0u8; 4];
+        address.copy_from_slice(&octets[12..]);
+        IpAddr::V4(Ipv4Addr::from(address))
+    } else {
+        IpAddr::V6(Ipv6Addr::from(octets))
+    }
 }
 
 #[cfg(test)]
@@ -348,6 +367,28 @@ mod tests {
         assert_eq!(published.len(), 1);
         assert_eq!(published[0].endpoint, sample.endpoint);
         assert!(published[0].endpoint.is_ipv4());
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_endpoints_keep_their_family() {
+        // A genuine IPv6 endpoint in the IPv4-mapped range packs to the
+        // same bytes as the IPv4 endpoint. Without the family tag it would
+        // unpack as IPv4, and the `SocketAddr` Titanium keys its per-peer
+        // controller on would no longer match the peer's real endpoint.
+        let feed = PacingFeed::new();
+        let sample = RawPacingSample {
+            public_key: [7; 32],
+            endpoint: "[::ffff:192.0.2.10]:1234".parse().unwrap(),
+            rx_bytes: 42,
+            loss: 0.0,
+            rtt_ms: Some(7),
+        };
+        feed.publish(&[sample]);
+
+        let published = feed.samples();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].endpoint, sample.endpoint);
+        assert!(published[0].endpoint.is_ipv6());
     }
 
     #[test]
