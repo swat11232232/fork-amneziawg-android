@@ -734,22 +734,20 @@ async fn recv_datagram_ecn(
     buf: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, bool)> {
     loop {
+        // try_io flattens the closure's Result: WouldBlock is both the
+        // not-ready signal and a spurious-wakeup recvmsg, and either
+        // way the right move is to wait for the next readable edge.
         match socket.try_io(tokio::io::Interest::READABLE, || {
             recvmsg_ecn(socket.as_fd().as_raw_fd(), buf)
         }) {
-            Ok(Ok(received)) => return Ok(received),
-            Ok(Err(error))
+            Ok(received) => return Ok(received),
+            Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.kind() == io::ErrorKind::Interrupted =>
             {
                 socket.readable().await?;
             }
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                // Readiness was lost between the poll and the call; wait
-                // for the next readable edge and retry.
-                socket.readable().await?;
-            }
+            Err(error) => return Err(error),
         }
     }
 }
