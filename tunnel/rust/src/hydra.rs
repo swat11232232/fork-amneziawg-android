@@ -4,7 +4,8 @@
 //! two weighted priority classes (urgent = control/interactive, 4:1 over
 //! normal, never strict), and aging promotion for long-waiting normal
 //! packets. Local only: wire format and packet bytes are untouched.
-//! Bypassed until the engine enables it after the first handshake.
+//! Bypassed until the engine enables it once the Android UI reports the
+//! tunnel as launched (`Tunnel.State.UP`, forwarded via JNI).
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};

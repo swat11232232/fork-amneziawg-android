@@ -123,6 +123,28 @@ pub extern "system" fn Java_org_amnezia_awg_RustNative_awgStart(
     }
 }
 
+/// Report whether the Android UI considers the tunnel launched
+/// (`Tunnel.State.UP`). HYDRA enables only while this is true; returns
+/// false when the handle is unknown (already stopped).
+#[no_mangle]
+pub extern "system" fn Java_org_amnezia_awg_RustNative_awgSetTunnelLaunched(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jint,
+    launched: jboolean,
+) -> jboolean {
+    match panic::catch_unwind(AssertUnwindSafe(|| {
+        if engine::set_tunnel_launched(handle, launched == JNI_TRUE) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })) {
+        Ok(result) => result,
+        Err(_) => JNI_FALSE,
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_amnezia_awg_RustNative_awgTurnOff(
     _env: JNIEnv,
