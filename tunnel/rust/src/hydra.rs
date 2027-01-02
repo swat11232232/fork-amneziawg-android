@@ -47,9 +47,9 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
+        let mut chunks = bytes.array_chunks::<8>();
         for chunk in &mut chunks {
-            self.add(u64::from_le_bytes(chunk.try_into().unwrap()));
+            self.add(u64::from_le_bytes(*chunk));
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
@@ -506,9 +506,7 @@ impl HydraMux {
                 }
                 None => {
                     self.refresh_oldest_normal();
-                    if self.oldest_normal.is_none() {
-                        return None;
-                    }
+                    self.oldest_normal?;
                 }
             }
         }

@@ -382,7 +382,7 @@ impl TitaniumController {
         self.prune_bw(now);
         if self.bw_max.is_empty() {
             let scaled =
-                ((self.bottleneck_bps as u64 * permille as u64) / 1000).max(MIN_BANDWIDTH_BPS);
+                (self.bottleneck_bps * permille as u64 / 1000).max(MIN_BANDWIDTH_BPS);
             self.bw_max.push_back((now, scaled));
         } else {
             for (_, bps) in &mut self.bw_max {
