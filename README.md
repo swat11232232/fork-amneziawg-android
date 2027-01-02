@@ -1,9 +1,5 @@
 # ⚠️ Code has been realized with [Claude Opus](https://arena.ai/agent)
 
-And by the way, if you have [Android Developer Verifier](https://developer.android.com/developer-verification), you can execute on [Shevery](https://github.com/HmnDev-Tech/shevery) or [Shizuku](https://github.com/rikkaapps/shizuku) + [aShell](https://github.com/sunilpaulmathew/aShell) this command: pm disable-user --user 0 com.google.android.verifier
-
-If you have [Samsung Autoblocker](https://docs.samsungknox.com/admin/fundamentals/whitepaper/samsung-knox-mobile-security/system-security/samsung-auto-blocker/), then execute this too: pm disable-user --user 0 com.samsung.android.rampart
-
 # Android GUI for [AmneziaWG](https://amnezia.org/learn-more/31_amneziawg)
 
 **[Download from the Play Store](https://play.google.com/store/apps/details?id=org.amnezia.awg)**
@@ -38,3 +34,10 @@ The userspace engine includes these related mechanisms:
 - **Startup fairness**: Startup's exponential gain is kept (a timid gain merely starves this flow), but its duration is bounded — the bandwidth plateau test, loss above the 2% tolerance, an early exit after two consecutive rounds with `latest_rtt ≥ 1.25 × min_rtt` (the Hystart++-like delay test that real-time BBR variants propose), and a hard 2 s cap. Leaving early costs one round: the next ProbeBW cycle starts with its 1.25 up-probe.
 - **ConnectRPC session metadata** (`proto/awg/session/v1/session.proto`): the schema generates the Rust service and the Android Connect-Kotlin client. While a userspace tunnel is active, Rust serves `SessionService.GetSessionMetadata` and `SessionService.GetPeerPacingStats` on an ephemeral `127.0.0.1` port; this listener is the external API only — the in-engine pacer reads the same counters from shared memory rather than from its own RPC endpoint. JNI exposes only that port; `TunnelManager.getSessionMetadata` uses the generated RPC client and returns the session UUIDv4, creation time, peer count, and `config_sha3_256` — the SHA3-256 fingerprint (RustCrypto `sha3` crate) of the exact userspace config string the session was started with, computed in `tunnel/rust/src/config.rs`. `TunnelManager.getPeerPacingStats` returns the same pacing feedback Titanium consumes, with its own per-client delivered/elapsed baseline. The listener is read-only, loopback-only, and stopped with the tunnel. Android cleartext traffic is allowed only for `localhost`; this RPC is not part of AmneziaWG/WireGuard packets.
 - **Per-session UUIDv4**: a new identity is created when a tunnel engine starts. The ConnectRPC response is the Android API for reading it; stopping and starting a tunnel creates a new identity.
+
+
+# Faq
+
+- And by the way, if you have [Android Developer Verifier](https://developer.android.com/developer-verification), you can execute on [Shevery](https://github.com/HmnDev-Tech/shevery) or [Shizuku](https://github.com/rikkaapps/shizuku) + [aShell](https://github.com/sunilpaulmathew/aShell) this command: **pm disable-user --user 0 com.google.android.verifier**
+
+- If you have [Samsung Autoblocker](https://docs.samsungknox.com/admin/fundamentals/whitepaper/samsung-knox-mobile-security/system-security/samsung-auto-blocker/), then execute this too: **pm disable-user --user 0 com.samsung.android.rampart**
