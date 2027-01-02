@@ -172,6 +172,7 @@ struct QueuedPacket {
 #[derive(Debug)]
 struct Stream {
     key: FlowKey,
+    #[allow(dead_code)] // read by tests/diagnostics; scheduler uses the index
     id: u32,
     is_default: bool,
     queues: [VecDeque<QueuedPacket>; 2],
@@ -290,6 +291,7 @@ impl HydraMux {
         self.submit_classified(packet, key, class, now)
     }
 
+    #[cfg(test)]
     fn submit_at(&mut self, packet: Vec<u8>, now: Instant) -> HydraSubmit {
         if !self.enabled {
             return self.bypass(packet);
@@ -356,10 +358,7 @@ impl HydraMux {
             if let Some(bytes) = self.pop_aged(now) {
                 return Some(bytes);
             }
-            let class = match self.pick_class() {
-                Some(class) => class,
-                None => return None,
-            };
+            let class = self.pick_class()?;
             match self.next_in_class(class) {
                 Some(queued) => {
                     let len = queued.bytes.len();
@@ -1011,6 +1010,7 @@ mod tests {
         with_ext[40] = 17;
         with_ext[41] = 0;
         with_ext[48..50].copy_from_slice(&1234u16.to_be_bytes());
+        with_ext[50..52].copy_from_slice(&5353u16.to_be_bytes());
         let ext = classify(&with_ext);
         assert_eq!((ext.src_port, ext.dst_port), (1234, 5353));
     }

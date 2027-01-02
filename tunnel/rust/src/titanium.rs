@@ -595,6 +595,7 @@ impl TitaniumPacer {
         }
     }
 
+    #[allow(dead_code)] // retained RPC-shaped entry point; pump folds samples inline
     pub(crate) fn observe_sample(
         &self,
         endpoint: SocketAddr,
