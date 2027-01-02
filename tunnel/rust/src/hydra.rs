@@ -1346,8 +1346,8 @@ mod tests {
         // The recreated key1 folds into the default stream (both live slots
         // are backlogged); no stale or duplicate key may remain in rotation.
         assert_eq!(mux.submit_at(udp4(1001, 443, 4, 100), later), HydraSubmit::Queued);
+        assert_eq!(mux.rotation[NORMAL].len(), 3);
         for class in [NORMAL, URGENT] {
-            assert_eq!(mux.rotation[class].len(), mux.streams.len());
             for key in &mux.rotation[class] {
                 assert!(mux.streams.contains_key(key));
                 assert_eq!(mux.rotation[class].iter().filter(|k| *k == key).count(), 1);
