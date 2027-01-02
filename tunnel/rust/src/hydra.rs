@@ -1,102 +1,93 @@
-//! HYDRA — HTTP/3-style local stream multiplexing for the TUN → network path.
+//! HYDRA: local per-flow fair queueing between the TUN reader and awgtun.
 //!
-//! The design mirrors QUIC (RFC 9000) streams as used by HTTP/3 (RFC 9114):
-//!
-//! * **Independent streams, ordered within, unordered across.** Each IP flow
-//!   gets its own FIFO queue, so a bulk transfer cannot head-of-line block an
-//!   interactive flow queued behind it — the same property QUIC streams give
-//!   HTTP/3 requests over UDP.
-//! * **Credit-based flow control at two levels**, like QUIC's per-stream
-//!   `MAX_STREAM_DATA` and connection-level limits: a per-stream queued-bytes
-//!   window and a global queued-bytes window. A packet that does not fit its
-//!   stream's window is dropped and counted instead of letting one flow eat
-//!   all memory (the TUN reader is the producer; dropping is how a datagram
-//!   transport signals backpressure).
-//! * **QUIC-shaped stream IDs.** IDs encode their type in the low bits:
-//!   `0` is HYDRA's reserved default/control stream (unclassifiable packets
-//!   and flows folded in when the stream table is full of backlogged
-//!   streams); application streams use the client-initiated bidirectional
-//!   stride `4, 8, 12, ...`.
-//! * **Prioritization by deficit round-robin.** QUIC leaves prioritization
-//!   to the application; HYDRA gives every backlogged stream a byte quantum
-//!   per round, so byte share is fair across streams regardless of packet
-//!   sizes, while a lone backlogged stream is served work-conservingly.
-//!
-//! * **Two priority classes, weighted — never strict.** Following the
-//!   spirit of RFC 9218's urgency parameter (collapsed from 0..7 to two
-//!   local classes), a packet is marked urgent when it is control or
-//!   interactive traffic: TCP SYN/FIN/RST and pure ACKs, ICMP, DNS (port
-//!   53), and DSCP CS4-or-higher (the EF/AF4x realtime-interactive range).
-//!   The urgent class receives a 4:1 byte-weighted share of the quantum —
-//!   not strict priority — because, as RFC 9218's fairness discussion
-//!   warns, an urgent flood from one flow must not starve normal traffic.
-//!   Each stream carries one FIFO per class, so a pure ACK can jump ahead
-//!   of the same flow's bulk data while per-class order is preserved.
-//! * **Aging promotion bounds normal-class latency.** FQ-CoDel (RFC 8290)
-//!   fights bufferbloat by dropping packets that waited too long in queue;
-//!   HYDRA instead promotes a normal packet whose head-of-line wait exceeds
-//!   25 ms ahead of the urgent budget. Nothing already queued is dropped
-//!   for latency reasons — the flow-control windows remain the only drops.
-//!
-//! Compatibility contract: HYDRA is a purely local scheduler sitting between
-//! the TUN reader and awgtun encryption. It never touches the wire format,
-//! the config syntax, or packet contents — the peer still sees ordinary
-//! AmneziaWG datagrams, only (possibly) reordered across flows, which IP
-//! tolerates and WireGuard's counter/anti-replay design expects. No config
-//! field changes; existing configs work unchanged.
-//!
-//! Activation: the mux starts **bypassed** — every packet is forwarded
-//! immediately, exactly as before HYDRA existed. The engine arms it only
-//! after the first completed handshake (the same signal the UI reflects as
-//! "connected"); from then on packets are queued per stream and released by
-//! the fair scheduler. Arming is a one-way latch for the life of the engine
-//! run: a rekey does not need it, and a restart creates a fresh mux.
+//! QUIC-shaped streams (per-flow FIFO, byte-fair DRR across streams),
+//! two weighted priority classes (urgent = control/interactive, 4:1 over
+//! normal, never strict), and aging promotion for long-waiting normal
+//! packets. Local only: wire format and packet bytes are untouched.
+//! Bypassed until the engine enables it after the first handshake.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// HYDRA's reserved default/control stream: unclassifiable packets land here,
-/// as do new flows when every stream slot is held by a backlogged stream.
 const DEFAULT_STREAM_ID: u32 = 0;
-/// Application stream IDs stride by 4 (QUIC client-initiated bidirectional).
 const STREAM_ID_STEP: u32 = 4;
-/// Maximum simultaneously tracked application streams (plus the default).
 const MAX_STREAMS: usize = 256;
-/// Per-stream flow-control window: queued bytes accepted per stream.
 const STREAM_WINDOW_BYTES: usize = 256 * 1024;
-/// Connection flow-control window: queued bytes accepted in total.
 const CONNECTION_WINDOW_BYTES: usize = 4 * 1024 * 1024;
-/// Deficit round-robin quantum (bytes) granted per stream per round.
 const QUANTUM_BYTES: usize = 4096;
-/// Priority class indexes into the per-class scheduler state.
 const NORMAL: usize = 0;
 const URGENT: usize = 1;
-/// Byte weight of the urgent class relative to normal in each weighted
-/// round (urgent gets `URGENT_WEIGHT * QUANTUM_BYTES`, normal `QUANTUM_BYTES`).
-/// Weighted, never strict: a normal packet always has a bounded wait even
-/// under a continuous urgent flood (and aging promotion caps it further).
 const URGENT_WEIGHT: usize = 4;
-/// Head-of-line wait after which a normal-class packet is promoted ahead of
-/// the urgent budget (FQ-CoDel-style latency bound, without dropping data).
 const AGING_THRESHOLD: Duration = Duration::from_millis(25);
 
-/// Outcome of submitting one TUN packet to the mux.
+/// FxHash-style hasher: SipHash is needlessly expensive for short keys on
+/// this hot path, and the keys (local flows, configured peers) are not
+/// remote-attacker-controlled in a way that needs HashDoS resistance; the
+/// stream table is capped at `MAX_STREAMS` regardless.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl FastHasher {
+    #[inline]
+    fn add(&mut self, value: u64) {
+        const SEED: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(SEED);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.add(n as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.add(n as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum HydraSubmit {
-    /// Bypassed (pre-handshake): forward this packet immediately, untouched.
     EmitNow(Vec<u8>),
-    /// Queued on its stream; the forwarder task was notified.
     Queued,
-    /// A flow-control window was full; the packet was dropped and counted.
     Dropped,
 }
 
-/// Runtime counters, for tests and diagnostics. Note that `emitted` counts
-/// both bypassed packets (emitted inline by the producer) and packets handed
-/// to the forwarder by the scheduler.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct HydraStats {
@@ -107,22 +98,17 @@ pub struct HydraStats {
     pub dropped_stream_window: u64,
     pub dropped_connection_window: u64,
     pub evicted_streams: u64,
-    /// Packets emitted by the scheduler from the urgent class. Bypassed
-    /// (pre-handshake) packets are counted only in `emitted`/`bypassed`.
     pub emitted_urgent: u64,
     pub emitted_normal: u64,
-    /// Normal-class packets served early by aging promotion.
     pub aged_promotions: u64,
     pub active_streams: usize,
     pub queued_packets: usize,
     pub queued_bytes: usize,
 }
 
-/// The flow a packet belongs to. Ports are zero when the packet carries none
-/// (non-first IP fragments, ICMP); `marker` then holds the ICMP identifier or
-/// the IP identification field, so fragments of one datagram stay together in
-/// one FIFO stream. The all-zero key (version 0) is the default stream.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Flow identity. Ports are 0 for port-less packets (fragments, ICMP);
+/// `marker` then holds the ICMP identifier / IP identification field.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FlowKey {
     version: u8,
     protocol: u8,
@@ -133,10 +119,8 @@ struct FlowKey {
     marker: u16,
 }
 
-impl Default for FlowKey {
-    /// The default/control stream's key: version 0 marks it as unclassified.
-    /// (`IpAddr` has no `Default`, hence the manual impl.)
-    fn default() -> Self {
+impl FlowKey {
+    fn default_stream() -> Self {
         Self {
             version: 0,
             protocol: 0,
@@ -149,21 +133,47 @@ impl Default for FlowKey {
     }
 }
 
-/// One queued packet plus the moment it entered the mux (aging promotion
-/// compares dequeue time against this; tests inject a synthetic clock).
+impl Default for FlowKey {
+    fn default() -> Self {
+        Self::default_stream()
+    }
+}
+
+impl std::hash::Hash for FlowKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // One packed write instead of per-field hashing.
+        let mut buf = [0u8; 40];
+        buf[0] = self.version;
+        buf[1] = self.protocol;
+        buf[2..4].copy_from_slice(&self.marker.to_be_bytes());
+        buf[4..6].copy_from_slice(&self.src_port.to_be_bytes());
+        buf[6..8].copy_from_slice(&self.dst_port.to_be_bytes());
+        buf[8..24].copy_from_slice(&ip_octets(self.src));
+        buf[24..40].copy_from_slice(&ip_octets(self.dst));
+        state.write(&buf);
+    }
+}
+
+fn ip_octets(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(addr) => addr.to_ipv6_mapped().octets(),
+        IpAddr::V6(addr) => addr.octets(),
+    }
+}
+
 #[derive(Debug)]
 struct QueuedPacket {
     bytes: Vec<u8>,
+    /// Enqueue time; read only for NORMAL packets (aging). Urgent packets
+    /// carry the mux epoch as a dummy so submit can skip the clock read.
     enqueued_at: Instant,
 }
 
 #[derive(Debug)]
 struct Stream {
+    key: FlowKey,
     id: u32,
     is_default: bool,
-    /// Per-class FIFOs: `[NORMAL, URGENT]`. A stream can be backlogged in
-    /// both classes at once, and participates in each class's rotation
-    /// independently.
     queues: [VecDeque<QueuedPacket>; 2],
     queued_bytes: usize,
     deficit: [usize; 2],
@@ -171,24 +181,46 @@ struct Stream {
     last_used: u64,
 }
 
-/// The HYDRA multiplexer state. Owned behind a mutex by the engine: the TUN
-/// producer submits, the forwarder task schedules. All operations are short
-/// and allocation-light; the only blocking primitive is the `Notify` used to
-/// wake the forwarder.
-#[derive(Debug)]
+impl Stream {
+    fn new(key: FlowKey, id: u32, is_default: bool, last_used: u64) -> Self {
+        Self {
+            key,
+            id,
+            is_default,
+            queues: [VecDeque::new(), VecDeque::new()],
+            queued_bytes: 0,
+            deficit: [0, 0],
+            in_rotation: [false, false],
+            last_used,
+        }
+    }
+
+    #[inline]
+    fn is_idle(&self) -> bool {
+        self.queues[NORMAL].is_empty() && self.queues[URGENT].is_empty()
+    }
+}
+
+/// HYDRA multiplexer. Streams live in a slab (`Vec<Stream>`) addressed by
+/// Copy `u32` indices — the scheduler never clones a `FlowKey` or rehashes
+/// to dequeue; the hash map is consulted once per submit.
 pub struct HydraMux {
     enabled: bool,
-    streams: HashMap<FlowKey, Stream>,
-    /// Per-class DRR state: rotation order and the stream currently being
-    /// served, indexed `[NORMAL, URGENT]`.
-    rotation: [VecDeque<FlowKey>; 2],
-    active: [Option<FlowKey>; 2],
-    /// Remaining byte budget of each class in the current weighted round;
-    /// refilled together when both classes are backlogged and both expire.
+    epoch: Instant,
+    streams: Vec<Stream>,
+    index: HashMap<FlowKey, u32, BuildHasherDefault<FastHasher>>,
+    rotation: [VecDeque<u32>; 2],
+    active: [Option<u32>; 2],
     class_remaining: [usize; 2],
     next_id: u32,
     seq: u64,
     queued_bytes_total: usize,
+    queued_packets: usize,
+    /// Exact minimum head-enqueue time over NORMAL queues, or None =
+    /// unknown (rescan on next use). Lets the aging check peek in O(1)
+    /// instead of scanning every backlogged stream per dequeue; a rescan
+    /// is needed only after the oldest head itself is popped.
+    oldest_normal: Option<(Instant, u32)>,
     stream_window: usize,
     connection_window: usize,
     quantum: usize,
@@ -199,29 +231,24 @@ pub struct HydraMux {
 
 impl HydraMux {
     pub fn new() -> Self {
-        Self::with_limits(
-            STREAM_WINDOW_BYTES,
-            CONNECTION_WINDOW_BYTES,
-            QUANTUM_BYTES,
-            MAX_STREAMS,
-        )
+        Self::with_limits(STREAM_WINDOW_BYTES, CONNECTION_WINDOW_BYTES, QUANTUM_BYTES, MAX_STREAMS)
     }
 
-    fn with_limits(
-        stream_window: usize,
-        connection_window: usize,
-        quantum: usize,
-        max_streams: usize,
-    ) -> Self {
+    fn with_limits(stream_window: usize, connection_window: usize, quantum: usize, max_streams: usize) -> Self {
+        let capacity = max_streams.min(64);
         Self {
             enabled: false,
-            streams: HashMap::new(),
+            epoch: Instant::now(),
+            streams: Vec::with_capacity(capacity),
+            index: HashMap::with_capacity_and_hasher(capacity.max(1), BuildHasherDefault::default()),
             rotation: [VecDeque::new(), VecDeque::new()],
             active: [None, None],
             class_remaining: [0, 0],
             next_id: STREAM_ID_STEP,
             seq: 0,
             queued_bytes_total: 0,
+            queued_packets: 0,
+            oldest_normal: None,
             stream_window,
             connection_window,
             quantum,
@@ -231,8 +258,6 @@ impl HydraMux {
         }
     }
 
-    /// Latch the mux from bypass into multiplexing mode. One-way by design:
-    /// the engine arms it after the first handshake and never disarms it.
     pub fn enable(&mut self) {
         self.enabled = true;
     }
@@ -241,8 +266,6 @@ impl HydraMux {
         self.enabled
     }
 
-    /// A handle to the wakeup signal the forwarder task waits on. Cloned out
-    /// so the waiting future does not borrow the mux itself.
     pub fn notify_handle(&self) -> Arc<Notify> {
         Arc::clone(&self.notify)
     }
@@ -250,41 +273,45 @@ impl HydraMux {
     #[allow(dead_code)]
     pub fn stats(&self) -> HydraStats {
         let mut stats = self.stats;
-        stats.active_streams = self.streams.len();
-        stats.queued_packets = self
-            .streams
-            .values()
-            .map(|s| s.queues[NORMAL].len() + s.queues[URGENT].len())
-            .sum();
+        stats.active_streams = self.index.len();
+        stats.queued_packets = self.queued_packets;
         stats.queued_bytes = self.queued_bytes_total;
         stats
     }
 
-    /// Submit one TUN packet. In bypass mode the packet round-trips
-    /// immediately; when enabled it is classified onto its stream's FIFO for
-    /// its priority class and the forwarder is woken, subject to the
-    /// flow-control windows.
     pub fn submit(&mut self, packet: Vec<u8>) -> HydraSubmit {
-        self.submit_at(packet, Instant::now())
+        if !self.enabled {
+            return self.bypass(packet);
+        }
+        let (key, class) = classify_with_class(&packet);
+        // Only normal packets need a real timestamp (aging); urgent ones
+        // never read enqueued_at.
+        let now = if class == NORMAL { Instant::now() } else { self.epoch };
+        self.submit_classified(packet, key, class, now)
     }
 
     fn submit_at(&mut self, packet: Vec<u8>, now: Instant) -> HydraSubmit {
-        self.stats.submitted += 1;
         if !self.enabled {
-            self.stats.bypassed += 1;
-            self.stats.emitted += 1;
-            return HydraSubmit::EmitNow(packet);
+            return self.bypass(packet);
         }
-
         let (key, class) = classify_with_class(&packet);
-        let len = packet.len();
-        let effective = self.stream_for(&key);
+        self.submit_classified(packet, key, class, now)
+    }
 
-        let stream = self
-            .streams
-            .get_mut(&effective)
-            .expect("stream_for just ensured the stream exists");
-        if stream.queued_bytes + len > self.stream_window {
+    fn bypass(&mut self, packet: Vec<u8>) -> HydraSubmit {
+        self.stats.submitted += 1;
+        self.stats.bypassed += 1;
+        self.stats.emitted += 1;
+        HydraSubmit::EmitNow(packet)
+    }
+
+    fn submit_classified(&mut self, packet: Vec<u8>, key: FlowKey, class: usize, now: Instant) -> HydraSubmit {
+        self.stats.submitted += 1;
+        let len = packet.len();
+        let idx = self.stream_index_for(&key);
+        let i = idx as usize;
+
+        if self.streams[i].queued_bytes + len > self.stream_window {
             self.stats.dropped_stream_window += 1;
             return HydraSubmit::Dropped;
         }
@@ -293,40 +320,41 @@ impl HydraMux {
             return HydraSubmit::Dropped;
         }
 
-        let was_empty = stream.queues[class].is_empty();
-        stream.queues[class].push_back(QueuedPacket {
-            bytes: packet,
-            enqueued_at: now,
-        });
-        stream.queued_bytes += len;
-        self.queued_bytes_total += len;
-        self.stats.enqueued += 1;
-        if was_empty
-            && self.active[class].as_ref() != Some(&effective)
-            && !stream.in_rotation[class]
-        {
-            stream.in_rotation[class] = true;
-            self.rotation[class].push_back(effective);
+        let was_empty_class = self.streams[i].queues[class].is_empty();
+        let was_empty_total = self.queued_packets == 0;
+        if class == NORMAL && was_empty_class {
+            if let Some((at, _)) = self.oldest_normal {
+                if now < at {
+                    self.oldest_normal = Some((now, idx));
+                }
+            }
         }
-        self.notify.notify_one();
+        self.streams[i].queues[class].push_back(QueuedPacket { bytes: packet, enqueued_at: now });
+        self.streams[i].queued_bytes += len;
+        self.queued_bytes_total += len;
+        self.queued_packets += 1;
+        self.stats.enqueued += 1;
+
+        if was_empty_class && self.active[class] != Some(idx) && !self.streams[i].in_rotation[class] {
+            self.streams[i].in_rotation[class] = true;
+            self.rotation[class].push_back(idx);
+        }
+        // The forwarder only parks when the mux is fully drained, so a
+        // wakeup is needed only on the empty -> non-empty transition.
+        if was_empty_total {
+            self.notify.notify_one();
+        }
         HydraSubmit::Queued
     }
 
-    /// Take the next packet to forward. Selection order: aging promotion
-    /// (a normal head-of-queue packet that waited too long), then the
-    /// weighted urgent/normal class budget, then deficit round-robin
-    /// across backlogged streams within the chosen class. Returns `None`
-    /// when every queue is empty.
     pub fn next_packet(&mut self) -> Option<Vec<u8>> {
         self.next_packet_at(Instant::now())
     }
 
     fn next_packet_at(&mut self, now: Instant) -> Option<Vec<u8>> {
         loop {
-            if let Some(key) = self.aged_normal_head(now) {
-                if let Some(bytes) = self.pop_aged_head(&key) {
-                    return Some(bytes);
-                }
+            if let Some(bytes) = self.pop_aged(now) {
+                return Some(bytes);
             }
             let class = match self.pick_class() {
                 Some(class) => class,
@@ -344,20 +372,12 @@ impl HydraMux {
                     return Some(queued.bytes);
                 }
                 None => {
-                    // The class drained between picking and serving (an
-                    // aging pop emptied it): forfeit its remaining budget
-                    // for this round and re-pick.
                     self.class_remaining[class] = 0;
                 }
             }
         }
     }
 
-    /// Weighted class choice. Work-conserving: a lone backlogged class is
-    /// always served. When both are backlogged, each round grants the
-    /// urgent class `URGENT_WEIGHT * quantum` bytes and normal `quantum`;
-    /// budgets refill together only once both have expired, so neither
-    /// class can be starved by the other.
     fn pick_class(&mut self) -> Option<usize> {
         match (self.class_backlogged(URGENT), self.class_backlogged(NORMAL)) {
             (false, false) => None,
@@ -377,170 +397,196 @@ impl HydraMux {
         }
     }
 
+    #[inline]
     fn class_backlogged(&self, class: usize) -> bool {
         self.active[class].is_some() || !self.rotation[class].is_empty()
     }
 
-    /// Deficit round-robin within one class (the v1 scheduler, per class).
     fn next_in_class(&mut self, class: usize) -> Option<QueuedPacket> {
         loop {
-            let key = match self.active[class].clone() {
-                Some(key) => key,
+            let idx = match self.active[class] {
+                Some(idx) => idx,
                 None => {
-                    let key = self.rotation[class].pop_front()?;
-                    if let Some(stream) = self.streams.get_mut(&key) {
+                    let idx = self.rotation[class].pop_front()?;
+                    if let Some(stream) = self.streams.get_mut(idx as usize) {
                         stream.in_rotation[class] = false;
-                        stream.deficit[class] =
-                            stream.deficit[class].saturating_add(self.quantum);
+                        stream.deficit[class] = stream.deficit[class].saturating_add(self.quantum);
                     }
-                    self.active[class] = Some(key.clone());
-                    key
+                    self.active[class] = Some(idx);
+                    idx
                 }
             };
-
-            let Some(stream) = self.streams.get_mut(&key) else {
-                self.active[class] = None;
-                continue;
-            };
-            if stream.queues[class].is_empty() {
-                stream.deficit[class] = 0;
+            let i = idx as usize;
+            if self.streams.get(i).is_none() {
                 self.active[class] = None;
                 continue;
             }
-            let front_len = stream.queues[class]
-                .front()
-                .map(|q| q.bytes.len())
-                .unwrap_or(0);
-            if stream.deficit[class] >= front_len {
-                let queued = stream.queues[class]
-                    .pop_front()
-                    .expect("queue checked non-empty");
-                stream.queued_bytes -= queued.bytes.len();
-                self.queued_bytes_total -= queued.bytes.len();
-                stream.deficit[class] -= queued.bytes.len();
+            if self.streams[i].queues[class].is_empty() {
+                self.streams[i].deficit[class] = 0;
+                self.active[class] = None;
+                continue;
+            }
+            let front_len = self.streams[i].queues[class].front().map_or(0, |q| q.bytes.len());
+            if self.streams[i].deficit[class] >= front_len {
+                let queued = self.detach_head(idx, class)?;
+                let len = queued.bytes.len();
+                self.streams[i].deficit[class] = self.streams[i].deficit[class].saturating_sub(len);
                 self.seq += 1;
-                stream.last_used = self.seq;
+                let seq = self.seq;
+                self.streams[i].last_used = seq;
                 self.stats.emitted += 1;
-                if stream.queues[class].is_empty() {
-                    // Classic DRR: leftover deficit is discarded once a
-                    // stream drains, so idle streams cannot bank credit.
-                    stream.deficit[class] = 0;
-                    self.active[class] = None;
+                if self.streams[i].queues[class].is_empty() {
+                    self.streams[i].deficit[class] = 0;
+                    if self.active[class] == Some(idx) {
+                        self.active[class] = None;
+                    }
                 }
                 return Some(queued);
             }
-
-            // Quantum exhausted mid-queue: rotate to the back. The deficit
-            // persists, so a jumbo packet larger than one quantum is emitted
-            // after a few rounds, interleaved fairly with other streams.
-            stream.in_rotation[class] = true;
-            self.rotation[class].push_back(key);
+            // Quantum exhausted mid-queue: rotate; deficit persists.
+            self.streams[i].in_rotation[class] = true;
+            self.rotation[class].push_back(idx);
             self.active[class] = None;
         }
     }
 
-    /// The normal-class stream whose head packet has waited at least
-    /// `AGING_THRESHOLD`, preferring the longest-waiting head. Only stream
-    /// heads in the normal rotation (plus its active stream) are checked —
-    /// a bounded scan over at most `max_streams` entries.
-    fn aged_normal_head(&self, now: Instant) -> Option<FlowKey> {
-        fn head_since(streams: &HashMap<FlowKey, Stream>, key: &FlowKey) -> Option<Instant> {
-            streams
-                .get(key)
-                .and_then(|s| s.queues[NORMAL].front())
-                .map(|q| q.enqueued_at)
+    /// Pop a stream head and fix the global byte/packet accounting.
+    fn detach_head(&mut self, idx: u32, class: usize) -> Option<QueuedPacket> {
+        let i = idx as usize;
+        let queued = self.streams[i].queues[class].pop_front()?;
+        let len = queued.bytes.len();
+        self.streams[i].queued_bytes -= len;
+        self.queued_bytes_total -= len;
+        self.queued_packets -= 1;
+        if class == NORMAL {
+            self.note_normal_head_popped(idx, queued.enqueued_at);
         }
-        let mut best: Option<(Instant, FlowKey)> = None;
-        let mut consider = |key: &FlowKey| {
-            if let Some(since) = head_since(&self.streams, key) {
-                if now.duration_since(since) >= AGING_THRESHOLD
-                    && best.as_ref().map_or(true, |(t, _)| since < *t)
-                {
-                    best = Some((since, key.clone()));
-                }
-            }
-        };
-        if let Some(active) = &self.active[NORMAL] {
-            consider(active);
-        }
-        for key in &self.rotation[NORMAL] {
-            consider(key);
-        }
-        best.map(|(_, key)| key)
+        Some(queued)
     }
 
-    /// Pop the aged head packet of `key`'s normal queue, keeping the DRR
-    /// bookkeeping consistent (a drained queue loses its deficit; rotation
-    /// membership is left for `next_in_class` to retire lazily, exactly as
-    /// for the empty-on-pop guard there).
-    fn pop_aged_head(&mut self, key: &FlowKey) -> Option<Vec<u8>> {
-        let stream = self.streams.get_mut(key)?;
-        let queued = stream.queues[NORMAL].pop_front()?;
-        stream.queued_bytes -= queued.bytes.len();
-        self.queued_bytes_total -= queued.bytes.len();
+    #[inline]
+    fn note_normal_head_popped(&mut self, idx: u32, at: Instant) {
+        if self.oldest_normal.is_some_and(|(cached_at, cached_idx)| cached_idx == idx && cached_at == at) {
+            self.oldest_normal = None;
+        }
+    }
+
+    fn pop_aged(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let idx = self.aged_candidate(now)?;
+        let queued = self.detach_head(idx, NORMAL)?;
         self.stats.emitted += 1;
         self.stats.emitted_normal += 1;
         self.stats.aged_promotions += 1;
-        if stream.queues[NORMAL].is_empty() {
-            stream.deficit[NORMAL] = 0;
-            if self.active[NORMAL].as_ref() == Some(key) {
+        let i = idx as usize;
+        if self.streams[i].queues[NORMAL].is_empty() {
+            self.streams[i].deficit[NORMAL] = 0;
+            if self.active[NORMAL] == Some(idx) {
                 self.active[NORMAL] = None;
             }
         }
         Some(queued.bytes)
     }
 
-    /// Resolve the stream for `key`, creating it if needed. When the table
-    /// is full, the least-recently-used *idle* stream is evicted; if every
-    /// tracked stream is backlogged the flow folds into the default stream
-    /// instead of being dropped.
-    fn stream_for(&mut self, key: &FlowKey) -> FlowKey {
-        self.seq += 1;
-        let tick = self.seq;
-        if let Some(stream) = self.streams.get_mut(key) {
-            stream.last_used = tick;
-            return key.clone();
-        }
-
-        let is_default = key.version == 0;
-        if !is_default && self.streams.len() >= self.max_streams {
-            let victim = self
-                .streams
-                .iter()
-                .filter(|(_, s)| {
-                    !s.is_default && s.queues[NORMAL].is_empty() && s.queues[URGENT].is_empty()
-                })
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(k, _)| k.clone());
-            match victim {
-                Some(victim) => {
-                    self.streams.remove(&victim);
-                    self.stats.evicted_streams += 1;
+    fn aged_candidate(&mut self, now: Instant) -> Option<u32> {
+        loop {
+            match self.oldest_normal {
+                Some((at, idx)) => {
+                    let valid = self
+                        .streams
+                        .get(idx as usize)
+                        .is_some_and(|s| s.queues[NORMAL].front().is_some_and(|q| q.enqueued_at == at));
+                    if !valid {
+                        self.oldest_normal = None;
+                        continue;
+                    }
+                    return if now.saturating_duration_since(at) >= AGING_THRESHOLD {
+                        Some(idx)
+                    } else {
+                        None
+                    };
                 }
-                None => return self.stream_for(&FlowKey::default()),
+                None => {
+                    self.refresh_oldest_normal();
+                    if self.oldest_normal.is_none() {
+                        return None;
+                    }
+                }
             }
         }
+    }
 
-        let id = if is_default {
+    fn refresh_oldest_normal(&mut self) {
+        let mut best: Option<(Instant, u32)> = None;
+        for idx in self.active[NORMAL].into_iter().chain(self.rotation[NORMAL].iter().copied()) {
+            if let Some(q) = self.streams.get(idx as usize).and_then(|s| s.queues[NORMAL].front()) {
+                if best.is_none_or(|(at, _)| q.enqueued_at < at) {
+                    best = Some((q.enqueued_at, idx));
+                }
+            }
+        }
+        self.oldest_normal = best;
+    }
+
+    fn alloc_id(&mut self, is_default: bool) -> u32 {
+        if is_default {
             DEFAULT_STREAM_ID
         } else {
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(STREAM_ID_STEP);
             id
-        };
-        self.streams.insert(
-            key.clone(),
-            Stream {
-                id,
-                is_default,
-                queues: [VecDeque::new(), VecDeque::new()],
-                queued_bytes: 0,
-                deficit: [0, 0],
-                in_rotation: [false, false],
-                last_used: tick,
-            },
-        );
-        key.clone()
+        }
+    }
+
+    /// Resolve (creating if needed) the slab index for `key`. New flows
+    /// fold into the default stream when the table is full of backlogged
+    /// streams; idle LRU streams are evicted (slot reused, stale rotation
+    /// entries scrubbed).
+    fn stream_index_for(&mut self, key: &FlowKey) -> u32 {
+        self.seq += 1;
+        let tick = self.seq;
+        if let Some(&idx) = self.index.get(key) {
+            self.streams[idx as usize].last_used = tick;
+            return idx;
+        }
+
+        let is_default = key.version == 0;
+        if !is_default && self.index.len() >= self.max_streams {
+            let victim = self
+                .streams
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_default && s.is_idle())
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i as u32);
+            match victim {
+                Some(victim) => {
+                    let i = victim as usize;
+                    let old_key = self.streams[i].key.clone();
+                    self.index.remove(&old_key);
+                    for class in 0..2 {
+                        self.rotation[class].retain(|&x| x != victim);
+                        if self.active[class] == Some(victim) {
+                            self.active[class] = None;
+                        }
+                    }
+                    if self.oldest_normal.is_some_and(|(_, cached)| cached == victim) {
+                        self.oldest_normal = None;
+                    }
+                    self.stats.evicted_streams += 1;
+                    let id = self.alloc_id(false);
+                    self.streams[i] = Stream::new(key.clone(), id, false, tick);
+                    self.index.insert(key.clone(), victim);
+                    return victim;
+                }
+                None => return self.stream_index_for(&FlowKey::default_stream()),
+            }
+        }
+
+        let id = self.alloc_id(is_default);
+        let idx = self.streams.len() as u32;
+        self.streams.push(Stream::new(key.clone(), id, is_default, tick));
+        self.index.insert(key.clone(), idx);
+        idx
     }
 }
 
@@ -550,50 +596,31 @@ impl Default for HydraMux {
     }
 }
 
-/// Classify a packet into its flow. Anything unparseable lands on the
-/// default stream rather than failing — classification must never break the
-/// data path.
+/// Classify a packet into its flow (test helper).
 #[cfg(test)]
 fn classify(packet: &[u8]) -> FlowKey {
     classify_with_class(packet).0
 }
 
-/// Classify a packet into its flow and priority class (`NORMAL`/`URGENT`).
-/// Urgency signals, in the spirit of RFC 9218 collapsed to two classes:
-/// DSCP CS4-or-higher, ICMP/ICMPv6, DNS (port 53 either side), and TCP
-/// control segments (SYN/FIN/RST, or no payload at all — pure ACKs).
+/// Classify into (flow, priority class). Anything unparseable lands on the
+/// default stream rather than failing the data path.
 fn classify_with_class(packet: &[u8]) -> (FlowKey, usize) {
     match packet.first() {
-        Some(b) if b >> 4 == 4 => {
-            classify_v4(packet).unwrap_or_else(|| (FlowKey::default(), NORMAL))
-        }
-        Some(b) if b >> 4 == 6 => {
-            classify_v6(packet).unwrap_or_else(|| (FlowKey::default(), NORMAL))
-        }
+        Some(b) if b >> 4 == 4 => classify_v4(packet).unwrap_or_else(|| (FlowKey::default(), NORMAL)),
+        Some(b) if b >> 4 == 6 => classify_v6(packet).unwrap_or_else(|| (FlowKey::default(), NORMAL)),
         _ => (FlowKey::default(), NORMAL),
     }
 }
 
-/// True for TCP segments that should not wait behind bulk data: connection
-/// control flags (FIN/SYN/RST), or no payload beyond the TCP header (pure
-/// ACKs, window probes, keepalives). `l4_total_len` is the IP payload
-/// length (everything after the IP header, as bounded by the IP total).
 fn tcp_is_control(l4: &[u8], l4_total_len: usize) -> bool {
     if l4.len() < 20 {
         return false;
     }
-    let flags = l4[13];
-    if flags & 0x07 != 0 {
-        return true; // FIN | SYN | RST — judged on the flags byte alone.
+    if l4[13] & 0x07 != 0 {
+        return true; // FIN | SYN | RST
     }
     let header_len = ((l4[12] >> 4) as usize) * 4;
-    if header_len < 20 {
-        return false;
-    }
-    // No payload beyond the TCP header: pure ACK (or keepalive/window
-    // probe). Require the IP length to agree exactly, so a bogus length
-    // field cannot mark data segments urgent.
-    l4_total_len == header_len
+    header_len >= 20 && l4_total_len == header_len
 }
 
 fn classify_v4(p: &[u8]) -> Option<(FlowKey, usize)> {
@@ -614,26 +641,18 @@ fn classify_v4(p: &[u8]) -> Option<(FlowKey, usize)> {
         protocol,
         src: IpAddr::V4(Ipv4Addr::new(p[12], p[13], p[14], p[15])),
         dst: IpAddr::V4(Ipv4Addr::new(p[16], p[17], p[18], p[19])),
-        ..FlowKey::default()
+        src_port: 0,
+        dst_port: 0,
+        marker: 0,
     };
 
-    // Priority class: DSCP CS4-or-higher (32+) is the realtime-interactive
-    // range (EF 46, AF41 34, CS5 40); below that, per-protocol signals.
     let total_field = usize::from(u16::from_be_bytes([p[2], p[3]]));
-    let total = if total_field >= ihl && total_field <= p.len() {
-        total_field
-    } else {
-        p.len()
-    };
-    let mut class = NORMAL;
-    if p[1] >> 2 >= 32 {
-        class = URGENT;
-    }
+    let total = if total_field >= ihl && total_field <= p.len() { total_field } else { p.len() };
+    let mut class = if p[1] >> 2 >= 32 { URGENT } else { NORMAL };
 
     let l4 = &p[ihl..];
     match protocol {
         1 => {
-            // ICMP: group by identifier so ping replies stay in one stream.
             if l4.len() >= 6 {
                 key.marker = u16::from_be_bytes([l4[4], l4[5]]);
             }
@@ -643,7 +662,7 @@ fn classify_v4(p: &[u8]) -> Option<(FlowKey, usize)> {
             key.src_port = u16::from_be_bytes([l4[0], l4[1]]);
             key.dst_port = u16::from_be_bytes([l4[2], l4[3]]);
             if key.src_port == 53 || key.dst_port == 53 {
-                class = URGENT; // DNS
+                class = URGENT;
             }
             if protocol == 6 && tcp_is_control(l4, total - ihl) {
                 class = URGENT;
@@ -652,8 +671,6 @@ fn classify_v4(p: &[u8]) -> Option<(FlowKey, usize)> {
         _ => {}
     }
     if key.src_port == 0 && key.dst_port == 0 && (frag_offset > 0 || more_fragments) {
-        // Port-less (fragment) traffic: keep fragments of one datagram on
-        // one stream via the identification field.
         key.marker = identification;
     }
     Some((key, class))
@@ -672,12 +689,11 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
         protocol: p[6],
         src: IpAddr::V6(Ipv6Addr::from(src)),
         dst: IpAddr::V6(Ipv6Addr::from(dst)),
-        ..FlowKey::default()
+        src_port: 0,
+        dst_port: 0,
+        marker: 0,
     };
 
-    // Walk extension headers to the upper-layer protocol. Bounded hops and
-    // bounds; a non-first fragment stops the walk because what follows the
-    // fragment header is fragment data, not headers.
     let mut next = p[6];
     let mut off = 40usize;
     let mut frag_offset: u16 = 0;
@@ -685,7 +701,6 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
     for _ in 0..8 {
         match next {
             0 | 43 | 60 => {
-                // Hop-by-hop / routing / destination options: (len + 1) * 8.
                 if off + 2 > p.len() {
                     return None;
                 }
@@ -697,7 +712,6 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
                 off += hlen;
             }
             44 => {
-                // Fragment: fixed 8 bytes; offset in units of 8 bytes.
                 if off + 8 > p.len() {
                     return None;
                 }
@@ -710,7 +724,6 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
                 }
             }
             51 => {
-                // Authentication header: (len + 2) * 4.
                 if off + 2 > p.len() {
                     return None;
                 }
@@ -726,11 +739,7 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
     }
     key.protocol = next;
 
-    // Priority class: same signals as IPv4 (DSCP in the traffic-class byte).
-    let mut class = NORMAL;
-    if p[1] >> 2 >= 32 {
-        class = URGENT;
-    }
+    let mut class = if p[1] >> 2 >= 32 { URGENT } else { NORMAL };
     let payload_len = usize::from(u16::from_be_bytes([p[4], p[5]]));
     let l4_total = (40 + payload_len)
         .saturating_sub(off)
@@ -748,7 +757,7 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
             key.src_port = u16::from_be_bytes([l4[0], l4[1]]);
             key.dst_port = u16::from_be_bytes([l4[2], l4[3]]);
             if key.src_port == 53 || key.dst_port == 53 {
-                class = URGENT; // DNS
+                class = URGENT;
             }
             if next == 6 && tcp_is_control(l4, l4_total) {
                 class = URGENT;
@@ -766,13 +775,9 @@ fn classify_v6(p: &[u8]) -> Option<(FlowKey, usize)> {
 mod tests {
     use super::*;
 
-    /// IPv4/UDP packet of `total_len` bytes; payload filled with `tag`.
     fn udp4(src_port: u16, dst_port: u16, tag: u8, total_len: usize) -> Vec<u8> {
         let mut p = vec![tag; total_len];
         p[0] = 0x45;
-        // Fragmentation field must be zeroed explicitly: the tag fill would
-        // otherwise leave a non-zero fragment offset, and the classifier
-        // would (correctly) refuse to read ports from a non-first fragment.
         p[6] = 0;
         p[7] = 0;
         p[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
@@ -793,22 +798,13 @@ mod tests {
         p
     }
 
-    /// IPv4/UDP fragment: `offset*8` bytes into the datagram, MF per flag.
-    fn udp4_fragment(
-        src_port: u16,
-        dst_port: u16,
-        tag: u8,
-        total_len: usize,
-        offset_units: u16,
-        more_fragments: bool,
-    ) -> Vec<u8> {
+    fn udp4_fragment(src_port: u16, dst_port: u16, tag: u8, total_len: usize, offset_units: u16, more_fragments: bool) -> Vec<u8> {
         let mut p = udp4(src_port, dst_port, tag, total_len);
         let field = (if more_fragments { 0x2000 } else { 0 }) | (offset_units & 0x1fff);
         p[6..8].copy_from_slice(&field.to_be_bytes());
         p
     }
 
-    /// IPv6/UDP packet; payload filled with `tag`. No extension headers.
     fn udp6(src_port: u16, dst_port: u16, tag: u8, total_len: usize) -> Vec<u8> {
         let mut p = vec![tag; total_len];
         p[0] = 0x60;
@@ -823,7 +819,6 @@ mod tests {
     }
 
     fn tag_of(packet: &[u8]) -> u8 {
-        // First payload byte for the builders above (IPv4: 20 + 8; IPv6: 40 + 8).
         let base = if packet[0] >> 4 == 4 { 28 } else { 48 };
         packet[base]
     }
@@ -856,16 +851,14 @@ mod tests {
         assert_eq!(stats.submitted, 3);
         assert_eq!(stats.bypassed, 3);
         assert_eq!(stats.queued_bytes, 0);
+        assert_eq!(stats.queued_packets, 0);
     }
 
     #[test]
     fn packets_queue_only_after_enable() {
         let mut mux = HydraMux::new();
         let pkt = udp4(1111, 443, 9, 200);
-        assert!(matches!(
-            mux.submit(pkt.clone()),
-            HydraSubmit::EmitNow(_)
-        ));
+        assert!(matches!(mux.submit(pkt.clone()), HydraSubmit::EmitNow(_)));
         mux.enable();
         assert!(mux.is_enabled());
         assert_eq!(mux.submit(pkt), HydraSubmit::Queued);
@@ -877,23 +870,11 @@ mod tests {
     fn bulk_stream_does_not_head_of_line_block_a_small_stream() {
         let mut mux = big_mux();
         mux.enable();
-        // Frozen clock: aging promotion must not perturb the DRR order.
         let t0 = Instant::now();
         for _ in 0..20 {
-            assert_eq!(
-                mux.submit_at(udp4(51820, 443, 1, 1400), t0),
-                HydraSubmit::Queued
-            );
+            assert_eq!(mux.submit_at(udp4(51820, 443, 1, 1400), t0), HydraSubmit::Queued);
         }
-        // Port 5353 (not 53): this packet is ordinary bulk-class traffic
-        // for the DRR assertion; DNS would now classify as urgent.
-        assert_eq!(
-            mux.submit_at(udp4(4444, 5353, 2, 92), t0),
-            HydraSubmit::Queued
-        );
-
-        // DRR quantum 4096: two 1400-byte packets from the bulk stream, then
-        // the small stream's packet must come out third — not after all 20.
+        assert_eq!(mux.submit_at(udp4(4444, 5353, 2, 92), t0), HydraSubmit::Queued);
         let mut tags = Vec::new();
         for _ in 0..4 {
             tags.push(tag_of(&mux.next_packet_at(t0).expect("packet")));
@@ -905,14 +886,11 @@ mod tests {
     fn per_stream_order_is_fifo_and_rounds_are_byte_fair() {
         let mut mux = big_mux();
         mux.enable();
-        // One flow: strict FIFO.
         for tag in 1..=5u8 {
             mux.submit(udp4(1000, 443, tag, 300));
         }
         assert_eq!(drain_tags(&mut mux, 5), vec![1, 2, 3, 4, 5]);
 
-        // Two equal flows of 1500-byte packets: first round is A A B B.
-        // Frozen clock: aging promotion must not perturb the DRR order.
         let t0 = Instant::now();
         for _ in 0..10 {
             mux.submit_at(udp4(2000, 443, 10, 1500), t0);
@@ -924,14 +902,9 @@ mod tests {
         }
         assert_eq!(tags.len(), 20);
         assert_eq!(&tags[..4], &[10, 10, 20, 20]);
-        // No prefix may run away: the two counts stay within a small bound.
         let (mut a, mut b) = (0i32, 0i32);
         for tag in &tags {
-            if *tag == 10 {
-                a += 1;
-            } else {
-                b += 1;
-            }
+            if *tag == 10 { a += 1; } else { b += 1; }
             assert!(a.abs_diff(b) <= 4, "unfair prefix: a={a} b={b}");
         }
         assert_eq!((a, b), (10, 10));
@@ -943,14 +916,12 @@ mod tests {
         mux.enable();
         assert_eq!(mux.submit(udp4(1111, 443, 1, 1400)), HydraSubmit::Queued);
         assert_eq!(mux.submit(udp4(1111, 443, 1, 1400)), HydraSubmit::Queued);
-        // 1400 + 1400 + 1400 > 3000-byte stream window: dropped, not queued.
         assert_eq!(mux.submit(udp4(1111, 443, 1, 1400)), HydraSubmit::Dropped);
-        // A different stream is unaffected by the first stream's window.
         assert_eq!(mux.submit(udp4(2222, 443, 2, 1400)), HydraSubmit::Queued);
         assert_eq!(mux.stats().dropped_stream_window, 1);
-
+        assert_eq!(mux.stats().queued_packets, 3);
         assert_eq!(drain_tags(&mut mux, 8), vec![1, 1, 2]);
-        // Draining replenished the first stream's credit.
+        assert_eq!(mux.stats().queued_packets, 0);
         assert_eq!(mux.submit(udp4(1111, 443, 1, 1400)), HydraSubmit::Queued);
     }
 
@@ -960,7 +931,6 @@ mod tests {
         mux.enable();
         assert_eq!(mux.submit(udp4(1111, 443, 1, 1400)), HydraSubmit::Queued);
         assert_eq!(mux.submit(udp4(1111, 443, 1, 1400)), HydraSubmit::Queued);
-        // Per-stream window is fine, but the connection window is exhausted.
         assert_eq!(mux.submit(udp4(2222, 443, 2, 1400)), HydraSubmit::Dropped);
         let stats = mux.stats();
         assert_eq!(stats.dropped_connection_window, 1);
@@ -973,16 +943,16 @@ mod tests {
         let mut mux = HydraMux::with_limits(1 << 20, 1 << 22, 4096, 2);
         mux.enable();
         mux.submit(udp4(1001, 443, 1, 100));
-        mux.next_packet(); // A drains -> idle, oldest
+        mux.next_packet();
         mux.submit(udp4(1002, 443, 2, 100));
-        mux.next_packet(); // B drains -> idle, newer
-        mux.submit(udp4(1003, 443, 3, 100)); // table full: evicts A
+        mux.next_packet();
+        mux.submit(udp4(1003, 443, 3, 100));
         let stats = mux.stats();
         assert_eq!(stats.evicted_streams, 1);
         assert_eq!(stats.active_streams, 2);
-        assert!(mux.streams.keys().any(|k| k.src_port == 1003));
-        assert!(mux.streams.keys().all(|k| k.src_port != 1001));
-        assert!(mux.streams.keys().any(|k| k.src_port == 1002));
+        assert!(mux.index.keys().any(|k| k.src_port == 1003));
+        assert!(mux.index.keys().all(|k| k.src_port != 1001));
+        assert!(mux.index.keys().any(|k| k.src_port == 1002));
     }
 
     #[test]
@@ -990,13 +960,9 @@ mod tests {
         let mut mux = HydraMux::with_limits(1 << 20, 1 << 22, 4096, 1);
         mux.enable();
         assert_eq!(mux.submit(udp4(1001, 443, 1, 100)), HydraSubmit::Queued);
-        // Sole slot is backlogged: flow B folds into default stream 0.
         assert_eq!(mux.submit(udp4(1002, 443, 2, 100)), HydraSubmit::Queued);
         assert_eq!(drain_tags(&mut mux, 4), vec![1, 2]);
-        assert!(mux
-            .streams
-            .values()
-            .any(|s| s.id == DEFAULT_STREAM_ID && s.is_default));
+        assert!(mux.streams.iter().any(|s| s.id == DEFAULT_STREAM_ID && s.is_default));
     }
 
     #[test]
@@ -1006,7 +972,7 @@ mod tests {
         for port in [1001u16, 1002, 1003] {
             mux.submit(udp4(port, 443, 1, 100));
         }
-        let mut ids: Vec<u32> = mux.streams.values().map(|s| s.id).collect();
+        let mut ids: Vec<u32> = mux.streams.iter().map(|s| s.id).collect();
         ids.sort_unstable();
         assert_eq!(ids, vec![4, 8, 12]);
     }
@@ -1018,7 +984,6 @@ mod tests {
         assert_eq!(udp.protocol, 17);
         assert_eq!((udp.src_port, udp.dst_port), (51820, 443));
         assert_eq!(udp.src, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-
         let tcp = classify(&tcp4(8080, 80, 0, 48));
         assert_eq!(tcp.protocol, 6);
         assert_eq!((tcp.src_port, tcp.dst_port), (8080, 80));
@@ -1026,13 +991,8 @@ mod tests {
 
     #[test]
     fn classifier_groups_fragments_by_identification_without_ports() {
-        // First fragment (offset 0, MF set) still exposes the ports.
         let first = classify(&udp4_fragment(1111, 2222, 0, 100, 0, true));
         assert_eq!((first.src_port, first.dst_port), (1111, 2222));
-        // Later fragments have no ports; they group among themselves by
-        // identification (0x1234 in the builders). They form their own stream
-        // (the first fragment carries the ports), and IP reassembly tolerates
-        // the resulting cross-stream reorder.
         let later = classify(&udp4_fragment(1111, 2222, 0, 100, 185, false));
         assert_eq!((later.src_port, later.dst_port), (0, 0));
         assert_eq!(later.marker, 0x1234);
@@ -1046,13 +1006,11 @@ mod tests {
         assert_eq!(plain.protocol, 17);
         assert_eq!((plain.src_port, plain.dst_port), (51820, 443));
 
-        // Hop-by-hop header (next = UDP, length 0 -> 8 bytes) before UDP.
         let mut with_ext = udp6(1234, 5353, 0, 84);
-        with_ext[6] = 0; // next header: hop-by-hop
-        with_ext[40] = 17; // ext header's next: UDP
-        with_ext[41] = 0; // ext length: (0 + 1) * 8 = 8 bytes
+        with_ext[6] = 0;
+        with_ext[40] = 17;
+        with_ext[41] = 0;
         with_ext[48..50].copy_from_slice(&1234u16.to_be_bytes());
-        with_ext[50..52].copy_from_slice(&5353u16.to_be_bytes());
         let ext = classify(&with_ext);
         assert_eq!((ext.src_port, ext.dst_port), (1234, 5353));
     }
@@ -1063,21 +1021,14 @@ mod tests {
         assert_eq!(classify(&[0x45, 1, 2]).version, 0);
         assert_eq!(classify(&[0x60, 1, 2, 3]).version, 0);
         let mut v4 = udp4(1, 2, 0, 100);
-        v4[0] = 0x44; // IHL below the 20-byte minimum
+        v4[0] = 0x44;
         assert_eq!(classify(&v4).version, 0);
     }
 
-    /// IPv4/TCP packet with a 20-byte TCP header; flags land in byte 33.
-    fn tcp4_packet(
-        src_port: u16,
-        dst_port: u16,
-        flags: u8,
-        payload_len: usize,
-        tag: u8,
-    ) -> Vec<u8> {
+    fn tcp4_packet(src_port: u16, dst_port: u16, flags: u8, payload_len: usize, tag: u8) -> Vec<u8> {
         let mut p = udp4(src_port, dst_port, tag, 20 + 20 + payload_len);
         p[9] = 6;
-        p[32] = 0x50; // data offset: 5 * 4 = 20 bytes
+        p[32] = 0x50;
         p[33] = flags;
         p
     }
@@ -1088,22 +1039,17 @@ mod tests {
 
     #[test]
     fn urgency_classification_covers_control_and_interactive_traffic() {
-        // TCP pure ACK (no payload), SYN, FIN, RST: urgent.
         assert_eq!(class_of(&tcp4_packet(1111, 443, 0x10, 0, 0)), URGENT);
         assert_eq!(class_of(&tcp4_packet(1111, 443, 0x02, 0, 0)), URGENT);
         assert_eq!(class_of(&tcp4_packet(1111, 443, 0x01, 0, 0)), URGENT);
         assert_eq!(class_of(&tcp4_packet(1111, 443, 0x04, 0, 0)), URGENT);
-        // TCP data segment (PSH+ACK with payload): normal.
         assert_eq!(class_of(&tcp4_packet(1111, 443, 0x18, 260, 0)), NORMAL);
-        // SYN with payload (odd but legal): still urgent via the SYN flag.
         assert_eq!(class_of(&tcp4_packet(1111, 443, 0x02, 100, 0)), URGENT);
 
-        // DNS either side: urgent. Ordinary UDP: normal.
         assert_eq!(class_of(&udp4(1111, 53, 0, 60)), URGENT);
         assert_eq!(class_of(&udp4(53, 1111, 0, 60)), URGENT);
         assert_eq!(class_of(&udp4(1111, 5353, 0, 60)), NORMAL);
 
-        // ICMP: urgent. DSCP EF (46) / CS4 (32): urgent; CS1 (8): normal.
         let mut icmp = udp4(1, 2, 0, 40);
         icmp[9] = 1;
         assert_eq!(class_of(&icmp), URGENT);
@@ -1117,9 +1063,8 @@ mod tests {
         cs1[1] = 8 << 2;
         assert_eq!(class_of(&cs1), NORMAL);
 
-        // IPv6: SYN urgent, DSCP AF41 (34) urgent, plain UDP normal.
         let mut syn6 = udp6(1111, 443, 0, 76);
-        syn6[6] = 6; // TCP, not the builder's UDP
+        syn6[6] = 6;
         syn6[52] = 0x50;
         syn6[53] = 0x02;
         assert_eq!(class_of(&syn6), URGENT);
@@ -1134,16 +1079,10 @@ mod tests {
         let mut mux = big_mux();
         mux.enable();
         let t0 = Instant::now();
-        // Bulk flow A (normal data, tag 1) floods first.
         for _ in 0..30 {
             mux.submit_at(udp4(51820, 443, 1, 1400), t0);
         }
-        // One pure ACK from another flow (tag 2) is urgent: it goes first
-        // despite arriving after 30 bulk packets.
         mux.submit_at(tcp4_packet(2222, 443, 0x10, 0, 2), t0);
-        // DSCP-EF flood (tag 3, urgent by marking) vs a normal trickle
-        // (tag 4): weighted rounds must still serve the normal packets
-        // promptly instead of starving them behind the whole flood.
         let mut ef = udp4(3333, 443, 3, 1400);
         ef[1] = 46 << 2;
         for _ in 0..20 {
@@ -1152,25 +1091,18 @@ mod tests {
         for _ in 0..5 {
             mux.submit_at(udp4(4444, 443, 4, 1400), t0);
         }
-
         let mut tags = Vec::new();
         while let Some(pkt) = mux.next_packet_at(t0) {
             tags.push(tag_of(&pkt));
         }
         assert_eq!(tags[0], 2, "pure ACK must jump the bulk backlog");
-        let first_normal = tags
-            .iter()
-            .position(|t| *t == 4)
-            .expect("normal trickle served");
-        assert!(
-            first_normal <= 16,
-            "normal served too late: index {first_normal}"
-        );
+        let first_normal = tags.iter().position(|t| *t == 4).expect("normal trickle served");
+        assert!(first_normal <= 16, "normal served too late: index {first_normal}");
         assert_eq!(tags.iter().filter(|t| **t == 4).count(), 5);
         let stats = mux.stats();
-        assert_eq!(stats.emitted_urgent, 21); // 1 ACK + 20 EF
-        assert_eq!(stats.emitted_normal, 35); // 30 bulk + 5 trickle
-        assert_eq!(stats.aged_promotions, 0); // frozen clock: no aging
+        assert_eq!(stats.emitted_urgent, 21);
+        assert_eq!(stats.emitted_normal, 35);
+        assert_eq!(stats.aged_promotions, 0);
     }
 
     #[test]
@@ -1178,22 +1110,37 @@ mod tests {
         let mut mux = big_mux();
         mux.enable();
         let t0 = Instant::now();
-        // One normal packet, then a small urgent backlog.
         mux.submit_at(udp4(1001, 443, 1, 1400), t0);
         for _ in 0..3 {
             mux.submit_at(tcp4_packet(1002, 443, 0x10, 0, 2), t0);
         }
-        // At t0 the urgent ACK wins.
         let first = mux.next_packet_at(t0).expect("packet");
         assert_eq!(tag_of(&first), 2);
-        // 30 ms later (past the 25 ms aging threshold) the waiting normal
-        // packet is promoted ahead of the remaining urgent backlog.
         let later = t0 + Duration::from_millis(30);
         let second = mux.next_packet_at(later).expect("packet");
         assert_eq!(tag_of(&second), 1);
         assert_eq!(mux.stats().aged_promotions, 1);
-        // Then the rest of the urgent queue drains normally.
         assert_eq!(tag_of(&mux.next_packet_at(later).expect("packet")), 2);
+    }
+
+    #[test]
+    fn aging_finds_the_next_oldest_head_after_the_first_is_popped() {
+        let mut mux = big_mux();
+        mux.enable();
+        let t0 = Instant::now();
+        mux.submit_at(udp4(1001, 443, 1, 1400), t0);
+        mux.submit_at(udp4(1003, 443, 4, 1400), t0);
+        for _ in 0..3 {
+            mux.submit_at(tcp4_packet(1002, 443, 0x10, 0, 2), t0);
+        }
+        assert_eq!(tag_of(&mux.next_packet_at(t0).expect("packet")), 2);
+        let later = t0 + Duration::from_millis(30);
+        let first_aged = tag_of(&mux.next_packet_at(later).expect("packet"));
+        let second_aged = tag_of(&mux.next_packet_at(later).expect("packet"));
+        let mut aged = vec![first_aged, second_aged];
+        aged.sort_unstable();
+        assert_eq!(aged, vec![1, 4]);
+        assert_eq!(mux.stats().aged_promotions, 2);
     }
 
     #[test]
@@ -1201,9 +1148,6 @@ mod tests {
         let mut mux = big_mux();
         mux.enable();
         let t0 = Instant::now();
-        // One flow: data, pure ACK, data (TCP flags in byte 33). The ACK
-        // uses the same stream's urgent FIFO, so it passes the flow's own
-        // earlier-queued bulk data; both data packets keep their order.
         mux.submit_at(tcp4_packet(1111, 443, 0x18, 500, 7), t0);
         mux.submit_at(tcp4_packet(1111, 443, 0x10, 0, 7), t0);
         mux.submit_at(tcp4_packet(1111, 443, 0x18, 500, 7), t0);
