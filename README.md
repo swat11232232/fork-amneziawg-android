@@ -41,3 +41,5 @@ The userspace engine includes these related mechanisms:
 - And by the way, if you have [Android Developer Verifier](https://developer.android.com/developer-verification), you can execute on [Shevery](https://github.com/HmnDev-Tech/shevery) or [Shizuku](https://github.com/rikkaapps/shizuku) + [aShell](https://github.com/sunilpaulmathew/aShell) this command: **pm disable-user --user 0 com.google.android.verifier**
 
 - If you have [Samsung Autoblocker](https://docs.samsungknox.com/admin/fundamentals/whitepaper/samsung-knox-mobile-security/system-security/samsung-auto-blocker/), then execute this too: **pm disable-user --user 0 com.samsung.android.rampart**
+
+# Releases — [here](https://github.com/swat11232232/fork-amneziawg-android/releases)
