@@ -37,6 +37,13 @@
 //!   HYDRA instead promotes a normal packet whose head-of-line wait exceeds
 //!   25 ms ahead of the urgent budget. Nothing already queued is dropped
 //!   for latency reasons — the flow-control windows remain the only drops.
+//!   Promotion is charged to the normal class's weighted byte budget and only
+//!   runs while urgent traffic competes: once a long-lived session's backlog
+//!   makes every normal head "aged", unbudgeted promotion would starve urgent
+//!   ACKs/DNS/ICMP forever and stall the tunnel. Rotation and LRU state are
+//!   also kept in sync on every dequeue and eviction, so a session with many
+//!   short-lived flows cannot leak stale rotation entries or grant one stream
+//!   multiple quanta per round.
 //!
 //! Compatibility contract: HYDRA is a purely local scheduler sitting between
 //! the TUN reader and awgtun encryption. It never touches the wire format,
@@ -168,7 +175,11 @@ struct Stream {
     queued_bytes: usize,
     deficit: [usize; 2],
     in_rotation: [bool; 2],
-    last_used: u64,
+    /// Last submit or emit time, used for LRU eviction. A wall-clock
+    /// `Instant` cannot wrap the way a packet counter does over a long
+    /// session, and updating it on dequeue too prevents an actively
+    /// drained stream from being mistaken for a stale one.
+    last_used: Instant,
 }
 
 /// The HYDRA multiplexer state. Owned behind a mutex by the engine: the TUN
@@ -187,7 +198,6 @@ pub struct HydraMux {
     /// refilled together when both classes are backlogged and both expire.
     class_remaining: [usize; 2],
     next_id: u32,
-    seq: u64,
     queued_bytes_total: usize,
     stream_window: usize,
     connection_window: usize,
@@ -220,7 +230,6 @@ impl HydraMux {
             active: [None, None],
             class_remaining: [0, 0],
             next_id: STREAM_ID_STEP,
-            seq: 0,
             queued_bytes_total: 0,
             stream_window,
             connection_window,
@@ -278,7 +287,7 @@ impl HydraMux {
 
         let (key, class) = classify_with_class(&packet);
         let len = packet.len();
-        let effective = self.stream_for(&key);
+        let effective = self.stream_for(&key, now);
 
         let stream = self
             .streams
@@ -299,12 +308,17 @@ impl HydraMux {
             enqueued_at: now,
         });
         stream.queued_bytes += len;
+        stream.last_used = now;
         self.queued_bytes_total += len;
         self.stats.enqueued += 1;
         if was_empty
             && self.active[class].as_ref() != Some(&effective)
             && !stream.in_rotation[class]
         {
+            // `in_rotation` tracks exact rotation membership; on eviction and
+            // aging dequeue we unlink stale keys, so the same key can never
+            // appear twice (which would hand it multiple quanta per round).
+            debug_assert!(!self.rotation[class].contains(&effective));
             stream.in_rotation[class] = true;
             self.rotation[class].push_back(effective);
         }
@@ -312,9 +326,9 @@ impl HydraMux {
         HydraSubmit::Queued
     }
 
-    /// Take the next packet to forward. Selection order: aging promotion
-    /// (a normal head-of-queue packet that waited too long), then the
-    /// weighted urgent/normal class budget, then deficit round-robin
+    /// Take the next packet to forward. Selection order: budgeted aging
+    /// promotion (a normal head-of-queue packet that waited too long), then
+    /// the weighted urgent/normal class budget, then deficit round-robin
     /// across backlogged streams within the chosen class. Returns `None`
     /// when every queue is empty.
     pub fn next_packet(&mut self) -> Option<Vec<u8>> {
@@ -323,16 +337,28 @@ impl HydraMux {
 
     fn next_packet_at(&mut self, now: Instant) -> Option<Vec<u8>> {
         loop {
-            if let Some(key) = self.aged_normal_head(now) {
-                if let Some(bytes) = self.pop_aged_head(&key) {
-                    return Some(bytes);
+            // Aging promotion preempts urgent only while the normal class
+            // still has weighted byte budget in this round. Once a long
+            // session's backlog makes every normal head older than the
+            // threshold, charging the promotion to the normal budget is what
+            // preserves urgent's 4:1 share: TCP ACKs, SYN/FIN/RST, DNS and
+            // ICMP cannot be starved indefinitely. When urgent is idle there
+            // is no reason to promote (normal DRR is already work-conserving)
+            // and the O(max_streams) scan is skipped entirely.
+            if self.class_backlogged(URGENT) && self.class_remaining[NORMAL] > 0 {
+                if let Some(key) = self.aged_normal_head(now) {
+                    if let Some(bytes) = self.pop_aged_head(&key, now) {
+                        self.class_remaining[NORMAL] = self.class_remaining[NORMAL]
+                            .saturating_sub(bytes.len());
+                        return Some(bytes);
+                    }
                 }
             }
             let class = match self.pick_class() {
                 Some(class) => class,
                 None => return None,
             };
-            match self.next_in_class(class) {
+            match self.next_in_class(class, now) {
                 Some(queued) => {
                     let len = queued.bytes.len();
                     self.class_remaining[class] = self.class_remaining[class].saturating_sub(len);
@@ -344,9 +370,8 @@ impl HydraMux {
                     return Some(queued.bytes);
                 }
                 None => {
-                    // The class drained between picking and serving (an
-                    // aging pop emptied it): forfeit its remaining budget
-                    // for this round and re-pick.
+                    // The class drained between picking and serving:
+                    // forfeit its remaining budget for this round and re-pick.
                     self.class_remaining[class] = 0;
                 }
             }
@@ -382,7 +407,7 @@ impl HydraMux {
     }
 
     /// Deficit round-robin within one class (the v1 scheduler, per class).
-    fn next_in_class(&mut self, class: usize) -> Option<QueuedPacket> {
+    fn next_in_class(&mut self, class: usize, now: Instant) -> Option<QueuedPacket> {
         loop {
             let key = match self.active[class].clone() {
                 Some(key) => key,
@@ -404,6 +429,7 @@ impl HydraMux {
             };
             if stream.queues[class].is_empty() {
                 stream.deficit[class] = 0;
+                stream.in_rotation[class] = false;
                 self.active[class] = None;
                 continue;
             }
@@ -418,8 +444,7 @@ impl HydraMux {
                 stream.queued_bytes -= queued.bytes.len();
                 self.queued_bytes_total -= queued.bytes.len();
                 stream.deficit[class] -= queued.bytes.len();
-                self.seq += 1;
-                stream.last_used = self.seq;
+                stream.last_used = now;
                 self.stats.emitted += 1;
                 if stream.queues[class].is_empty() {
                     // Classic DRR: leftover deficit is discarded once a
@@ -453,7 +478,9 @@ impl HydraMux {
         let mut best: Option<(Instant, FlowKey)> = None;
         let mut consider = |key: &FlowKey| {
             if let Some(since) = head_since(&self.streams, key) {
-                if now.duration_since(since) >= AGING_THRESHOLD
+                // Saturating: a non-monotonic clock reading must never panic
+                // the data path (`Instant::duration_since` would).
+                if now.saturating_duration_since(since) >= AGING_THRESHOLD
                     && best.as_ref().map_or(true, |(t, _)| since < *t)
                 {
                     best = Some((since, key.clone()));
@@ -470,19 +497,24 @@ impl HydraMux {
     }
 
     /// Pop the aged head packet of `key`'s normal queue, keeping the DRR
-    /// bookkeeping consistent (a drained queue loses its deficit; rotation
-    /// membership is left for `next_in_class` to retire lazily, exactly as
-    /// for the empty-on-pop guard there).
-    fn pop_aged_head(&mut self, key: &FlowKey) -> Option<Vec<u8>> {
+    /// bookkeeping consistent. If draining empties the queue, unlink the key
+    /// from the rotation immediately: leaving a stale entry behind lets a
+    /// later LRU eviction + recreation of the same flow push a duplicate
+    /// rotation entry, which over a long session grows without bound and
+    /// grants that stream multiple quanta per round.
+    fn pop_aged_head(&mut self, key: &FlowKey, now: Instant) -> Option<Vec<u8>> {
         let stream = self.streams.get_mut(key)?;
         let queued = stream.queues[NORMAL].pop_front()?;
         stream.queued_bytes -= queued.bytes.len();
         self.queued_bytes_total -= queued.bytes.len();
+        stream.last_used = now;
         self.stats.emitted += 1;
         self.stats.emitted_normal += 1;
         self.stats.aged_promotions += 1;
         if stream.queues[NORMAL].is_empty() {
             stream.deficit[NORMAL] = 0;
+            stream.in_rotation[NORMAL] = false;
+            self.remove_from_rotation(NORMAL, key);
             if self.active[NORMAL].as_ref() == Some(key) {
                 self.active[NORMAL] = None;
             }
@@ -490,15 +522,44 @@ impl HydraMux {
         Some(queued.bytes)
     }
 
+    /// Remove `key` from one class's rotation. Bounded by `max_streams + 1`.
+    fn remove_from_rotation(&mut self, class: usize, key: &FlowKey) {
+        if let Some(index) = self.rotation[class].iter().position(|k| k == key) {
+            self.rotation[class].remove(index);
+        }
+    }
+
+    /// Unlink an evicted stream from every scheduler index before dropping
+    /// it from `streams`, so no stale key can survive eviction.
+    fn unlink_stream(&mut self, key: &FlowKey) {
+        for class in [NORMAL, URGENT] {
+            self.remove_from_rotation(class, key);
+            if self.active[class].as_ref() == Some(key) {
+                self.active[class] = None;
+            }
+        }
+    }
+
+    /// Allocate a QUIC-shaped application stream ID, skipping 0 (reserved)
+    /// and any ID still held by a live stream if `next_id` has wrapped.
+    fn allocate_id(&mut self) -> u32 {
+        for _ in 0..=self.max_streams {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(STREAM_ID_STEP);
+            if id != DEFAULT_STREAM_ID && !self.streams.values().any(|s| s.id == id) {
+                return id;
+            }
+        }
+        STREAM_ID_STEP
+    }
+
     /// Resolve the stream for `key`, creating it if needed. When the table
     /// is full, the least-recently-used *idle* stream is evicted; if every
     /// tracked stream is backlogged the flow folds into the default stream
     /// instead of being dropped.
-    fn stream_for(&mut self, key: &FlowKey) -> FlowKey {
-        self.seq += 1;
-        let tick = self.seq;
+    fn stream_for(&mut self, key: &FlowKey, now: Instant) -> FlowKey {
         if let Some(stream) = self.streams.get_mut(key) {
-            stream.last_used = tick;
+            stream.last_used = now;
             return key.clone();
         }
 
@@ -514,19 +575,18 @@ impl HydraMux {
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(victim) => {
+                    self.unlink_stream(&victim);
                     self.streams.remove(&victim);
                     self.stats.evicted_streams += 1;
                 }
-                None => return self.stream_for(&FlowKey::default()),
+                None => return self.stream_for(&FlowKey::default(), now),
             }
         }
 
         let id = if is_default {
             DEFAULT_STREAM_ID
         } else {
-            let id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(STREAM_ID_STEP);
-            id
+            self.allocate_id()
         };
         self.streams.insert(
             key.clone(),
@@ -537,7 +597,7 @@ impl HydraMux {
                 queued_bytes: 0,
                 deficit: [0, 0],
                 in_rotation: [false, false],
-                last_used: tick,
+                last_used: now,
             },
         );
         key.clone()
@@ -1212,5 +1272,150 @@ mod tests {
             flags.push(pkt[33]);
         }
         assert_eq!(flags, vec![0x10, 0x18, 0x18]);
+    }
+
+    #[test]
+    fn aging_promotion_respects_the_weighted_budget_under_sustained_load() {
+        let mut mux = big_mux();
+        mux.enable();
+        let t0 = Instant::now();
+        // A long-lived session's queue deepens until every normal head is
+        // older than the aging threshold: 8 bulk flows, 20 MTU packets each.
+        for port in 1001..=1008u16 {
+            for _ in 0..20 {
+                assert_eq!(
+                    mux.submit_at(udp4(port, 443, 1, 1400), t0),
+                    HydraSubmit::Queued
+                );
+            }
+        }
+        let later = t0 + Duration::from_millis(60);
+        // Urgent pure ACKs arrive after the normal backlog has aged.
+        for _ in 0..10 {
+            assert_eq!(
+                mux.submit_at(tcp4_packet(2000, 443, 0x10, 0, 2), later),
+                HydraSubmit::Queued
+            );
+        }
+
+        let mut tags = Vec::new();
+        while let Some(pkt) = mux.next_packet_at(later) {
+            tags.push(tag_of(&pkt));
+        }
+        assert_eq!(tags.iter().filter(|t| **t == 2).count(), 10);
+        let first_urgent = tags.iter().position(|t| *t == 2).expect("urgent served");
+        let last_urgent = tags.iter().rposition(|t| *t == 2).expect("urgent served");
+        // Unbudgeted aging would serve all 160 normal packets first; with
+        // the budget in place at most one normal quantum (~3 MTU packets)
+        // precedes the urgent round.
+        assert!(first_urgent <= 4, "urgent starved by aging: {first_urgent}");
+        assert!(last_urgent <= 20, "urgent delayed too long: {last_urgent}");
+        let stats = mux.stats();
+        assert!(stats.aged_promotions <= 4, "aging was not budgeted");
+        assert_eq!(stats.emitted_normal, 160);
+        assert_eq!(stats.queued_packets, 0);
+    }
+
+    #[test]
+    fn aging_drain_and_eviction_keep_rotation_membership_exact() {
+        let mut mux = HydraMux::with_limits(1 << 20, 1 << 22, 4096, 2);
+        mux.enable();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(1);
+        let later = t0 + Duration::from_millis(40);
+
+        let key1 = classify(&udp4(1001, 443, 1, 100));
+        let key2 = classify(&udp4(1002, 443, 2, 100));
+
+        assert_eq!(mux.submit_at(udp4(1001, 443, 1, 100), t0), HydraSubmit::Queued);
+        assert_eq!(mux.submit_at(udp4(1002, 443, 2, 100), t1), HydraSubmit::Queued);
+        assert_eq!(mux.rotation[NORMAL].len(), 2);
+
+        // Drain key1's only packet via the aging path while key1 is still in
+        // rotation; it must be unlinked rather than left as a stale entry.
+        assert_eq!(tag_of(&mux.pop_aged_head(&key1, later).expect("aged")), 1);
+        assert_eq!(mux.rotation[NORMAL].len(), 1);
+        assert!(!mux.streams[&key1].in_rotation[NORMAL]);
+
+        // key1 is idle and older than key2: submitting key3 evicts key1.
+        assert_eq!(mux.submit_at(udp4(1003, 443, 3, 100), later), HydraSubmit::Queued);
+        assert_eq!(mux.stats().evicted_streams, 1);
+        assert!(!mux.streams.contains_key(&key1));
+        assert!(mux.streams.contains_key(&key2));
+
+        // The recreated key1 folds into the default stream (both live slots
+        // are backlogged); no stale or duplicate key may remain in rotation.
+        assert_eq!(mux.submit_at(udp4(1001, 443, 4, 100), later), HydraSubmit::Queued);
+        for class in [NORMAL, URGENT] {
+            assert_eq!(mux.rotation[class].len(), mux.streams.len());
+            for key in &mux.rotation[class] {
+                assert!(mux.streams.contains_key(key));
+                assert_eq!(mux.rotation[class].iter().filter(|k| *k == key).count(), 1);
+            }
+            for (key, stream) in &mux.streams {
+                assert_eq!(stream.in_rotation[class], mux.rotation[class].contains(key));
+            }
+        }
+    }
+
+    #[test]
+    fn long_session_churn_keeps_rotation_and_byte_accounting_consistent() {
+        let mut mux = HydraMux::with_limits(300_000, 4_000_000, 4096, 16);
+        mux.enable();
+        let mut now = Instant::now();
+        for step in 0..4000usize {
+            now += Duration::from_millis(1);
+            let port = 1000 + (step % 40) as u16;
+            let packet = if step % 17 == 0 {
+                tcp4_packet(port, 443, 0x10, 0, 7)
+            } else {
+                udp4(port, 443, 1, 600)
+            };
+            let _ = mux.submit_at(packet, now);
+            for _ in 0..3 {
+                if mux.next_packet_at(now).is_none() {
+                    break;
+                }
+            }
+
+            let summed: usize = mux.streams.values().map(|s| s.queued_bytes).sum();
+            assert_eq!(mux.stats().queued_bytes, summed, "bytes at step {step}");
+            assert!(mux.streams.len() <= 17, "stream table at step {step}");
+            for class in [NORMAL, URGENT] {
+                assert!(mux.rotation[class].len() <= mux.streams.len(), "step {step}");
+                for key in &mux.rotation[class] {
+                    assert!(mux.streams.contains_key(key), "stale key at step {step}");
+                    assert_eq!(
+                        mux.rotation[class].iter().filter(|k| *k == key).count(),
+                        1,
+                        "duplicate rotation entry at step {step}"
+                    );
+                    assert!(mux.streams[key].in_rotation[class], "step {step}");
+                }
+                for (key, stream) in &mux.streams {
+                    assert_eq!(
+                        stream.in_rotation[class],
+                        mux.rotation[class].contains(key),
+                        "in_rotation out of sync at step {step}"
+                    );
+                    if mux.active[class].as_ref() == Some(key) {
+                        assert!(!stream.in_rotation[class], "active in rotation at step {step}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn aging_handles_a_non_monotonic_clock_without_panicking() {
+        let mut mux = big_mux();
+        mux.enable();
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_millis(60);
+        mux.submit_at(udp4(1001, 443, 1, 1400), later);
+        mux.submit_at(tcp4_packet(1002, 443, 0x10, 0, 2), later);
+        // A backwards step in the injected clock must not panic the data path.
+        assert_eq!(tag_of(&mux.next_packet_at(t0).expect("urgent")), 2);
+        assert_eq!(mux.stats().aged_promotions, 0);
     }
 }
