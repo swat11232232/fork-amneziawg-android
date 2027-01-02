@@ -354,10 +354,7 @@ impl HydraMux {
                     }
                 }
             }
-            let class = match self.pick_class() {
-                Some(class) => class,
-                None => return None,
-            };
+            let class = self.pick_class()?;
             match self.next_in_class(class, now) {
                 Some(queued) => {
                     let len = queued.bytes.len();
