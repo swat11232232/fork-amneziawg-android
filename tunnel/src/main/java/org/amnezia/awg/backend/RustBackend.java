@@ -458,6 +458,16 @@ public final class RustBackend implements Backend {
 
             currentTunnel = tunnel;
             currentConfig = config;
+            // The UI/backend state is the source of truth for "tunnel
+            // launched": getState() reports UP only now that the engine is
+            // started and currentTunnel is set (this is the state the UI
+            // shows for a running tunnel). HYDRA must check exactly this
+            // and start only when it is true, so forward the verdict to
+            // the Rust engine; until it arrives HYDRA bypasses inline.
+            final boolean tunnelLaunched =
+                    getState(tunnel) == State.UP && currentTunnelHandle >= 0;
+            if (!awgSetTunnelLaunched(currentTunnelHandle, tunnelLaunched))
+                Log.w(TAG, "HYDRA gate: native engine did not accept tunnel-launched signal");
             launchStatusJob();
         } else {
             if (currentTunnelHandle == -1) {
@@ -469,6 +479,10 @@ public final class RustBackend implements Backend {
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
+            // Tunnel is no longer launched in the UI: clear the HYDRA
+            // gate before stopping the engine (engine.stop() clears it
+            // as well, so nothing can leak into a later session).
+            awgSetTunnelLaunched(handleToClose, false);
             awgTurnOff(handleToClose);
             try {
                 vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
@@ -536,8 +550,10 @@ public final class RustBackend implements Backend {
             if (owner != null) {
                 final Tunnel tunnel = owner.currentTunnel;
                 if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
+                    if (owner.currentTunnelHandle != -1) {
+                        awgSetTunnelLaunched(owner.currentTunnelHandle, false);
                         awgTurnOff(owner.currentTunnelHandle);
+                    }
                     owner.currentTunnel = null;
                     owner.currentTunnelHandle = -1;
                     owner.currentConfig = null;

@@ -27,5 +27,13 @@ public final class RustNative {
 
     public static native boolean awgStart(int handle);
 
+    /**
+     * Report whether the UI considers the tunnel launched ({@code Tunnel.State.UP}).
+     * HYDRA in the Rust engine stays bypassed until this is {@code true}.
+     *
+     * @return false when the handle is unknown (engine already stopped).
+     */
+    public static native boolean awgSetTunnelLaunched(int handle, boolean launched);
+
     public static native String awgVersion();
 }

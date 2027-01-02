@@ -85,6 +85,9 @@ pub(crate) struct EngineRecord {
     udp4: Mutex<Option<StdUdpSocket>>,
     udp6: Mutex<Option<StdUdpSocket>>,
     started: AtomicBool,
+    // Set from the Android UI/backend via JNI when the tunnel is launched
+    // (`Tunnel.State.UP`); HYDRA stays bypassed until this is true.
+    tunnel_launched: Arc<AtomicBool>,
     start_lock: Mutex<()>,
     runtime: Mutex<Option<Runtime>>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -199,6 +202,7 @@ impl EngineRecord {
             udp4: Mutex::new(Some(udp4)),
             udp6: Mutex::new(udp6),
             started: AtomicBool::new(false),
+            tunnel_launched: Arc::new(AtomicBool::new(false)),
             start_lock: Mutex::new(()),
             runtime: Mutex::new(None),
             task: Mutex::new(None),
@@ -267,6 +271,7 @@ impl EngineRecord {
             udp6,
             receiver,
             Arc::clone(&self.pacing_feed),
+            Arc::clone(&self.tunnel_launched),
             startup_tx,
         ));
 
@@ -300,6 +305,7 @@ impl EngineRecord {
     }
 
     fn stop(&self) {
+        self.tunnel_launched.store(false, Ordering::Release);
         let _start_lock = self.start_lock.lock();
         if let Some(stop) = self.stop.lock().take() {
             let _ = stop.send(true);
@@ -355,6 +361,12 @@ impl EngineRecord {
         } else {
             -1
         }
+    }
+
+    /// Record whether the Android UI reports this tunnel as launched
+    /// (`Tunnel.State.UP`). HYDRA checks this flag and nothing else.
+    pub(crate) fn set_tunnel_launched(&self, launched: bool) {
+        self.tunnel_launched.store(launched, Ordering::Release);
     }
 
     pub(crate) fn stats_as_uapi(&self) -> String {
@@ -498,6 +510,7 @@ async fn run_engine(
     udp6_std: Option<StdUdpSocket>,
     mut stop: watch::Receiver<bool>,
     pacing_feed: Arc<PacingFeed>,
+    tunnel_launched: Arc<AtomicBool>,
     startup: oneshot::Sender<Result<(), String>>,
 ) {
     let tun = match register_tun(tun_fd) {
@@ -541,12 +554,12 @@ async fn run_engine(
     let tun_write_lock = Arc::new(AsyncMutex::new(()));
 
     // HYDRA (HTTP/3-style local stream multiplexing) starts bypassed: every
-    // packet takes the original direct path to awgtun. The timer task arms
-    // it once a handshake completes — the same signal the UI shows as
-    // "connected" — and the TUN producer latches it into the mux. It never
-    // changes the wire format or the config, so existing configs are safe.
+    // packet takes the original direct path to awgtun. The TUN producer
+    // enables it only once the Android UI/backend reports the tunnel as
+    // launched (`tunnel_launched`, set via JNI from `Tunnel.State.UP`).
+    // It never changes the wire format or the config, so existing configs
+    // are safe.
     let hydra = Arc::new(Mutex::new(HydraMux::new()));
-    let hydra_armed = Arc::new(AtomicBool::new(false));
 
     let initial_packets = drain_initial_packets(&state);
     send_network_packets(&sockets, initial_packets).await;
@@ -557,7 +570,7 @@ async fn run_engine(
         Arc::clone(&state),
         sockets.clone(),
         Arc::clone(&hydra),
-        Arc::clone(&hydra_armed),
+        Arc::clone(&tunnel_launched),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
@@ -590,7 +603,6 @@ async fn run_engine(
     tasks.spawn(tunnel_timers(
         Arc::clone(&state),
         sockets.clone(),
-        Arc::clone(&hydra_armed),
         BytesMut::with_capacity(MAX_PACKET_SIZE),
     ));
 
@@ -622,7 +634,7 @@ async fn tun_to_network(
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
     hydra: Arc<Mutex<HydraMux>>,
-    hydra_armed: Arc<AtomicBool>,
+    tunnel_launched: Arc<AtomicBool>,
     mut input: BytesMut,
     mut output: BytesMut,
 ) -> io::Result<()> {
@@ -647,23 +659,26 @@ async fn tun_to_network(
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "TUN closed"));
         }
 
-        // HYDRA latch: the timer task arms the gate once a handshake is
-        // complete (the UI's green "connected"); the first packet after
-        // that flips the mux from bypass to multiplexing, once, for the
-        // life of this engine run. Locks are never held across forwarding:
-        // the submit block ends (and drops the mux guard) before any await.
+        // HYDRA gate: the mux flips from bypass to multiplexing only once
+        // the Android UI/backend has reported the tunnel as launched
+        // (`Tunnel.State.UP`, forwarded via JNI into `tunnel_launched`);
+        // until then every packet takes the original direct path. This
+        // check/latch runs once, on the first packet after launch, for
+        // the life of this engine run. Locks are never held across
+        // forwarding: the submit block ends (and drops the mux guard)
+        // before any await.
         let submit = {
             let mut mux = hydra.lock();
-            if !mux.is_enabled() && hydra_armed.load(Ordering::Relaxed) {
+            if !mux.is_enabled() && tunnel_launched.load(Ordering::Acquire) {
                 mux.enable();
-                eprintln!("[awg-rust] HYDRA multiplexer enabled (first handshake complete)");
+                eprintln!("[awg-rust] HYDRA multiplexer enabled (tunnel launched in UI)");
             }
             mux.submit(input[..read].to_vec())
         };
 
         match submit {
             HydraSubmit::EmitNow(packet) => {
-                // Bypass (pre-handshake): the original direct path, inline.
+                // Bypass (tunnel not launched in UI yet): direct path, inline.
                 logged_hydra_drop = false;
                 forward_tun_packet(&state, &sockets, &packet, &mut output[..]).await;
             }
@@ -697,8 +712,8 @@ async fn forward_tun_packet(
 }
 
 /// Drains HYDRA's fair queue into awgtun for the whole session. While HYDRA
-/// is bypassed (pre-handshake) nothing is ever queued and this simply parks
-/// on the mux notification; engine teardown aborts it like the other tasks.
+/// is bypassed (tunnel not launched in UI) nothing is ever queued and this
+/// simply parks on the mux notification; teardown aborts it like the rest.
 async fn hydra_forwarder(
     hydra: Arc<Mutex<HydraMux>>,
     state: Arc<Mutex<EngineState>>,
@@ -788,7 +803,6 @@ async fn network_to_tun(
 async fn tunnel_timers(
     state: Arc<Mutex<EngineState>>,
     sockets: SocketSet,
-    hydra_armed: Arc<AtomicBool>,
     mut output: BytesMut,
 ) -> io::Result<()> {
     output.resize(MAX_PACKET_SIZE, 0);
@@ -801,16 +815,6 @@ async fn tunnel_timers(
         sockets.titanium.tick(now);
         let packets = update_timers(&state, &sockets, &mut output[..]);
         send_network_packets(&sockets, packets).await;
-
-        // Arm HYDRA on the same signal the UI shows as connected: some peer
-        // has a completed handshake (stats reports a handshake age). The
-        // TUN producer latches it into the mux on its next packet; until
-        // then packets bypass the queue exactly as before. One-way latch:
-        // a later rekey does not disarm it, and an engine restart re-arms
-        // from scratch with a fresh mux.
-        if !hydra_armed.load(Ordering::Relaxed) && any_handshake_complete(&state) {
-            hydra_armed.store(true, Ordering::Relaxed);
-        }
 
         // Titanium's feedback is the lock-free feed update_timers just
         // published: reading it costs a handful of atomic loads in this same
@@ -1098,16 +1102,6 @@ fn network_packet_authenticates_peer(packet: &[u8], config: &Amnezia3Config) -> 
         })
 }
 
-/// True when any peer reports a completed handshake — the condition the
-/// Android UI reflects as "connected" (a non-zero last-handshake time).
-fn any_handshake_complete(state: &Arc<Mutex<EngineState>>) -> bool {
-    state
-        .lock()
-        .peers
-        .iter()
-        .any(|peer| peer.tunnel.stats().0.is_some())
-}
-
 fn update_timers(
     state: &Arc<Mutex<EngineState>>,
     sockets: &SocketSet,
@@ -1285,6 +1279,15 @@ pub(crate) fn session_rpc_port(handle: i32) -> i32 {
     find(handle).map_or(-1, |engine| engine.session_rpc_port())
 }
 
+/// Forward the Android UI's tunnel-launched verdict (`Tunnel.State.UP`)
+/// into the engine; HYDRA enables only while this is set.
+pub(crate) fn set_tunnel_launched(handle: i32, launched: bool) -> bool {
+    find(handle).map_or(false, |engine| {
+        engine.set_tunnel_launched(launched);
+        true
+    })
+}
+
 fn find(handle: i32) -> Option<Arc<EngineRecord>> {
     engine_registry().lock().get(&handle).cloned()
 }
@@ -1292,6 +1295,22 @@ fn find(handle: i32) -> Option<Arc<EngineRecord>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_launched_flag_starts_clear_and_toggles() {
+        let (one_end, _other_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let config = "private_key=0000000000000000000000000000000000000000000000000000000000000001\n\
+                      mtu=1280\n\
+                      public_key=0000000000000000000000000000000000000000000000000000000000000001\n\
+                      allowed_ip=0.0.0.0/0\n";
+        let record = EngineRecord::new(OwnedFd::from(one_end), config).unwrap();
+        // HYDRA must stay bypassed until the UI reports the tunnel launched.
+        assert!(!record.tunnel_launched.load(Ordering::Acquire));
+        record.set_tunnel_launched(true);
+        assert!(record.tunnel_launched.load(Ordering::Acquire));
+        record.set_tunnel_launched(false);
+        assert!(!record.tunnel_launched.load(Ordering::Acquire));
+    }
 
     #[test]
     fn the_per_datagram_send_path_delivers() {
