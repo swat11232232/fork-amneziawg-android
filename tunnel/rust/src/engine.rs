@@ -1554,6 +1554,98 @@ mod tests {
     }
 
     #[test]
+    fn expired_peer_handshake_is_restarted_by_the_timer_task() {
+        use awgtun::amnezia::U32Range;
+
+        let runtime = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let local_private = StaticSecret::random();
+            let local_public = PublicKey::from(&local_private);
+            let peer_public = PublicKey::from(&StaticSecret::random());
+
+            // Shrink REJECT_AFTER_TIME so awgtun's expiry path
+            // (REJECT_AFTER_TIME * 3 without new keys) is reached in a few
+            // seconds instead of the default nine minutes. No handshake is
+            // ever completed: an idle peer expires the same way.
+            let mut config = Amnezia3Config::default();
+            config.timing_ranges.reject_after_time = U32Range::single(1);
+
+            let rate_limiter = Arc::new(RateLimiter::new(&local_public, HANDSHAKE_RATE_LIMIT));
+            let tunnel = Tunn::new_with_amnezia3(
+                local_private.clone(),
+                peer_public,
+                None,
+                None,
+                7,
+                Some(Arc::clone(&rate_limiter)),
+                config.clone(),
+            )
+            .unwrap();
+            let state = Arc::new(Mutex::new(EngineState {
+                peers: vec![PeerRuntime {
+                    public_key: *peer_public.as_bytes(),
+                    endpoint: Some("192.0.2.10:51820".parse().unwrap()),
+                    allowed_ips: Vec::new(),
+                    amnezia: config.clone(),
+                    tunnel,
+                }],
+                routes: Vec::new(),
+                peer_index_by_key: HashMap::new(),
+                peer_index_by_tunnel_index: HashMap::new(),
+                local_private_key: local_private,
+                local_public_key: local_public,
+                amnezia: config.clone(),
+                rate_limiter,
+            }));
+            let sockets = SocketSet {
+                v4: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                v6: None,
+                amnezia: config,
+                titanium: Arc::new(TitaniumPacer::new()),
+                pacing_feed: Arc::new(PacingFeed::new()),
+            };
+            let mut output = vec![0u8; 512];
+
+            // Drive the same timer entry point the engine uses until awgtun
+            // reports the peer expired.
+            let mut expired = false;
+            for _ in 0..80 {
+                let _ = update_timers(&state, &sockets, &mut output);
+                if state.lock().peers[0].tunnel.is_expired() {
+                    expired = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(
+                expired,
+                "awgtun should expire an idle peer after REJECT_AFTER_TIME * 3"
+            );
+
+            // The timer task must answer that state with a fresh handshake
+            // initiation, not with silence until the next TUN packet arrives.
+            let packets = update_timers(&state, &sockets, &mut output);
+            assert!(
+                !state.lock().peers[0].tunnel.is_expired(),
+                "the timer task must restart an expired handshake"
+            );
+            assert!(
+                !packets.is_empty(),
+                "the restarted handshake initiation must be sent"
+            );
+            assert!(
+                packets
+                    .iter()
+                    .any(|packet| packet.bytes.len() >= HANDSHAKE_INIT_SIZE),
+                "expected a handshake initiation datagram"
+            );
+        });
+    }
+
+    #[test]
     fn hexadecimal_key_encoding_is_exactly_64_lowercase_characters() {
         let key = [0xab; 32];
         assert_eq!(encode_hex(&key), "ab".repeat(32));
